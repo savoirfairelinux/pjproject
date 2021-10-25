@@ -83,6 +83,18 @@ static pj_bool_t alloc_on_data_recvfrom(pj_activesock_t *asock,
                                        int addr_len,
                                        pj_status_t status);
 
+static pj_status_t test_host_addr(pj_bool_t use_ipv6, pj_sockaddr *addr)
+{
+    pj_status_t status = pj_gethostip(GET_AF(use_ipv6), addr);
+    if (use_ipv6 && (status != PJ_SUCCESS ||
+                     pj_check_addr_type(addr, PJ_ADDR_TYPE_LINK_LOCAL)))
+    {
+        pj_str_t loopback = pj_str((char *)"::1");
+        return pj_sockaddr_init(pj_AF_INET6(), addr, &loopback, 0);
+    }
+    return status;
+}
+
 pj_status_t create_test_server(pj_stun_config *stun_cfg,
                                pj_uint32_t flags,
                                const char *domain,
@@ -97,17 +109,9 @@ pj_status_t create_test_server(pj_stun_config *stun_cfg,
 
     PJ_ASSERT_RETURN(stun_cfg && domain && p_test_srv, PJ_EINVAL);
 
-    if (use_ipv6) {
-        /* pj_gethostip() may return IPv6 link-local and will cause EINVAL
-         * error, so let's just hardcode it.
-         */
-        pj_sockaddr_init(pj_AF_INET6(), &hostip, NULL, 0);
-        hostip.ipv6.sin6_addr.s6_addr[15] = 1;
-    } else {
-        status = pj_gethostip(GET_AF(use_ipv6), &hostip);
-        if (status != PJ_SUCCESS)
-            RETURN_ERROR(status);
-    }
+    status = test_host_addr(use_ipv6, &hostip);
+    if (status != PJ_SUCCESS)
+        RETURN_ERROR(status);
 
     pool = pj_pool_create(stun_cfg->pf, THIS_FILE, 512, 512, NULL);
     test_srv = (test_server*) PJ_POOL_ZALLOC_T(pool, test_server);
@@ -825,22 +829,13 @@ static pj_bool_t turn_on_data_read(test_server *test_srv,
 
         alloc->pool = pj_pool_create(test_srv->stun_cfg->pf, "alloc", 512, 512, NULL);
 
-        /* Create relay socket */       
-        pj_sockaddr_init(GET_AF(use_ipv6), &alloc->alloc_addr, NULL, 0);
-        if (use_ipv6) {
-            /* pj_gethostip() may return IPv6 link-local and will cause EINVAL
-             * error, so let's just hardcode it.
-             */
-            pj_sockaddr_init(pj_AF_INET6(), &alloc->alloc_addr, NULL, 0);
-            alloc->alloc_addr.ipv6.sin6_addr.s6_addr[15] = 1;
-        } else {
-            status = pj_gethostip(GET_AF(use_ipv6), &alloc->alloc_addr);
-            if (status != PJ_SUCCESS) {
-                pj_pool_release(alloc->pool);
-                pj_stun_msg_create_response(pool, req, PJ_STUN_SC_SERVER_ERROR,
-                                            NULL, &resp);
-                goto send_pkt;
-            }
+        /* Use the same interface as the local ICE peer's TURN permission. */
+        status = test_host_addr(use_ipv6, &alloc->alloc_addr);
+        if (status != PJ_SUCCESS) {
+            pj_pool_release(alloc->pool);
+            pj_stun_msg_create_response(pool, req, PJ_STUN_SC_SERVER_ERROR,
+                                        NULL, &resp);
+            goto send_pkt;
         }
 
         status = pj_activesock_create_udp(alloc->pool, &alloc->alloc_addr, NULL, 

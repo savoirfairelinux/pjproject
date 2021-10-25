@@ -419,6 +419,147 @@ static void destroy_sess(struct test_sess *sess, unsigned wait_msec)
     pj_pool_safe_release(&sess->pool);
 }
 
+#if !PJ_IOQUEUE_FAST_TRACK
+struct send_queue_test
+{
+    pj_bool_t   init_done;
+    pj_status_t init_status;
+    unsigned    sent_cnt;
+};
+
+static void queue_test_on_complete(pj_ice_strans *ice_st,
+                                   pj_ice_strans_op op,
+                                   pj_status_t status)
+{
+    struct send_queue_test *test =
+        (struct send_queue_test *)pj_ice_strans_get_user_data(ice_st);
+
+    if (op == PJ_ICE_STRANS_OP_INIT) {
+        test->init_done = PJ_TRUE;
+        test->init_status = status;
+    }
+}
+
+static void queue_test_on_data_sent(pj_ice_strans *ice_st, pj_ssize_t sent)
+{
+    struct send_queue_test *test =
+        (struct send_queue_test *)pj_ice_strans_get_user_data(ice_st);
+
+    if (sent > 0)
+        ++test->sent_cnt;
+}
+
+int ice_send_queue_test(void)
+{
+    app_sess_t app_sess;
+    struct send_queue_test test;
+    pj_ice_strans_cfg cfg;
+    pj_ice_strans_cb cb;
+    pj_ice_strans *ice = NULL;
+    pj_sockaddr dst;
+    pj_str_t dst_ip = pj_str((char *)"127.0.0.1");
+    char small[32] = "first packet";
+    char large[128] = "retried packet";
+    pj_sock_t receiver = PJ_INVALID_SOCKET;
+    int addr_len = sizeof(dst);
+    pj_time_val deadline;
+    pj_status_t status;
+    int rc = 0;
+
+    pj_bzero(&test, sizeof(test));
+    status = create_stun_config(&app_sess);
+    if (status != PJ_SUCCESS)
+        return -910;
+
+    pj_ice_strans_cfg_default(&cfg);
+    pj_memcpy(&cfg.stun_cfg, &app_sess.stun_cfg, sizeof(pj_stun_config));
+    cfg.stun_tp_cnt = 1;
+    pj_ice_strans_stun_cfg_default(&cfg.stun_tp[0]);
+    cfg.stun_tp[0].af = pj_AF_INET();
+    cfg.num_send_buf = 2;
+    cfg.send_buf_size = sizeof(small);
+
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_ice_complete = &queue_test_on_complete;
+    cb.on_data_sent = &queue_test_on_data_sent;
+    status = pj_ice_strans_create("queue", &cfg, 1, &test, &cb, &ice);
+    if (status != PJ_SUCCESS) {
+        rc = -911;
+        goto on_return;
+    }
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += 10;
+    while (!test.init_done) {
+        pj_time_val now;
+
+        poll_events(&app_sess.stun_cfg, 10, PJ_FALSE);
+        pj_gettimeofday(&now);
+        if (now.sec > deadline.sec) {
+            rc = -912;
+            goto on_return;
+        }
+    }
+    if (test.init_status != PJ_SUCCESS) {
+        rc = -913;
+        goto on_return;
+    }
+
+    pj_sockaddr_init(pj_AF_INET(), &dst, &dst_ip, 0);
+    if (pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &receiver) ||
+        pj_sock_bind(receiver, &dst, pj_sockaddr_get_len(&dst)) ||
+        pj_sock_getsockname(receiver, &dst, &addr_len)) {
+        rc = -914;
+        goto on_return;
+    }
+    status = pj_ice_strans_sendto2(ice, 1, small, sizeof(small),
+                                   &dst, pj_sockaddr_get_len(&dst));
+    if (status != PJ_EPENDING) {
+        rc = -914;
+        goto on_return;
+    }
+
+    status = pj_ice_strans_sendto2(ice, 1, large, sizeof(large),
+                                   &dst, pj_sockaddr_get_len(&dst));
+    if (status != PJ_EBUSY) {
+        PJ_LOG(1,(THIS_FILE, "expected PJ_EBUSY, got %d (sent=%u)",
+                  status, test.sent_cnt));
+        rc = -915;
+        goto on_return;
+    }
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += 5;
+    while (test.sent_cnt == 0) {
+        pj_time_val now;
+        poll_events(&app_sess.stun_cfg, 10, PJ_FALSE);
+        pj_gettimeofday(&now);
+        if (PJ_TIME_VAL_GTE(now, deadline)) {
+            rc = -916;
+            goto on_return;
+        }
+    }
+
+    status = pj_ice_strans_sendto2(ice, 1, large, sizeof(large),
+                                   &dst, pj_sockaddr_get_len(&dst));
+    if (status != PJ_EPENDING) {
+        rc = -917;
+        goto on_return;
+    }
+    poll_events(&app_sess.stun_cfg, 100, PJ_FALSE);
+    if (test.sent_cnt != 2)
+        rc = -918;
+
+on_return:
+    if (ice)
+        pj_ice_strans_destroy(ice);
+    if (receiver != PJ_INVALID_SOCKET)
+        pj_sock_close(receiver);
+    destroy_stun_config(&app_sess);
+    return rc;
+}
+#endif
+
 static void ice_on_rx_data(pj_ice_strans *ice_st,
                            unsigned comp_id,
                            void *pkt, pj_size_t size,
@@ -1664,7 +1805,7 @@ static pj_status_t wvp_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
                                  unsigned transport_id,
                                  const void *pkt, pj_size_t size,
                                  const pj_sockaddr_t *dst_addr,
-                                 unsigned dst_addr_len)
+                                 unsigned dst_addr_len, pj_bool_t app_data)
 {
     struct wvp_sess *src = (struct wvp_sess*) ice->user_data;
     struct wvp_test *t = src->test;
@@ -1672,6 +1813,7 @@ static pj_status_t wvp_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
     struct wvp_pkt *p;
 
     PJ_UNUSED_ARG(dst_addr_len);
+    PJ_UNUSED_ARG(app_data);
 
     /* Sends to the bogon address fail synchronously, as if the local route
      * to it is prohibited (EPERM).
@@ -1794,7 +1936,8 @@ static pj_status_t wvp_create_sess(struct wvp_test *t, struct wvp_sess *s,
     status = pj_ice_sess_add_cand(s->ice, 1, WVP_TP_ID,
                                   PJ_ICE_CAND_TYPE_HOST, 65535, &fnd,
                                   &s->addr, &s->addr, &s->addr,
-                                  pj_sockaddr_get_len(&s->addr), &cand_id);
+                                  pj_sockaddr_get_len(&s->addr), &cand_id,
+                                  PJ_CAND_UDP);
     return status;
 }
 
@@ -2116,12 +2259,14 @@ static pj_status_t vfull_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
                                    unsigned transport_id,
                                    const void *pkt, pj_size_t size,
                                    const pj_sockaddr_t *dst_addr,
-                                   unsigned dst_addr_len)
+                                   unsigned dst_addr_len,
+                                   pj_bool_t app_data)
 {
     struct vfull_test *t = (struct vfull_test*) ice->user_data;
     unsigned i;
 
     PJ_UNUSED_ARG(dst_addr_len);
+    PJ_UNUSED_ARG(app_data);
 
     if (ice == t->victim) {
         const pj_sockaddr *src;
@@ -2316,7 +2461,7 @@ int ice_valid_list_full_test(void)
                                       (pj_uint16_t)(65535 - i), &fnd,
                                       &t.laddr[i], &t.laddr[i], &t.laddr[i],
                                       pj_sockaddr_get_len(&t.laddr[i]),
-                                      &cand_id);
+                                      &cand_id, PJ_CAND_UDP);
         if (status != PJ_SUCCESS) {
             rc = -22; goto on_return;
         }
@@ -2329,7 +2474,7 @@ int ice_valid_list_full_test(void)
                                       (pj_uint16_t)(65535 - i), &fnd,
                                       &t.raddr[i], &t.raddr[i], &t.raddr[i],
                                       pj_sockaddr_get_len(&t.raddr[i]),
-                                      &cand_id);
+                                      &cand_id, PJ_CAND_UDP);
         if (status != PJ_SUCCESS) {
             rc = -23; goto on_return;
         }
@@ -2447,13 +2592,15 @@ static pj_status_t stnom_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
                                    unsigned transport_id,
                                    const void *pkt, pj_size_t size,
                                    const pj_sockaddr_t *dst_addr,
-                                   unsigned dst_addr_len)
+                                   unsigned dst_addr_len,
+                                   pj_bool_t app_data)
 {
     struct stnom_test *t = (struct stnom_test*) ice->user_data;
     unsigned i;
 
     PJ_UNUSED_ARG(comp_id);
     PJ_UNUSED_ARG(dst_addr_len);
+    PJ_UNUSED_ARG(app_data);
 
     if (transport_id != 1 || size < 20) {
         t->shim_err = PJ_TRUE;
@@ -2633,7 +2780,7 @@ static int stnom_run(unsigned scenario)
                                       (pj_uint16_t)(65535 - i), &fnd,
                                       &t.laddr[i], &t.laddr[i], &t.laddr[i],
                                       pj_sockaddr_get_len(&t.laddr[i]),
-                                      &cand_id);
+                                      &cand_id, PJ_CAND_UDP);
         if (status != PJ_SUCCESS || cand_id != i) {
             rc = -22; goto on_return;
         }
@@ -2643,7 +2790,8 @@ static int stnom_run(unsigned scenario)
     pj_sockaddr_init(pj_AF_INET(), &t.raddr, &ip, 34501);
     status = pj_ice_sess_add_cand(t.peer, 1, 1, PJ_ICE_CAND_TYPE_HOST,
                                   65535, &fnd, &t.raddr, &t.raddr, &t.raddr,
-                                  pj_sockaddr_get_len(&t.raddr), &cand_id);
+                                  pj_sockaddr_get_len(&t.raddr), &cand_id,
+                                  PJ_CAND_UDP);
     if (status != PJ_SUCCESS) {
         rc = -23; goto on_return;
     }
@@ -2761,11 +2909,13 @@ static pj_status_t rxstop_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
                                     unsigned transport_id,
                                     const void *pkt, pj_size_t size,
                                     const pj_sockaddr_t *dst_addr,
-                                    unsigned dst_addr_len)
+                                    unsigned dst_addr_len,
+                                    pj_bool_t app_data)
 {
     PJ_UNUSED_ARG(ice); PJ_UNUSED_ARG(comp_id); PJ_UNUSED_ARG(transport_id);
     PJ_UNUSED_ARG(pkt); PJ_UNUSED_ARG(size);
     PJ_UNUSED_ARG(dst_addr); PJ_UNUSED_ARG(dst_addr_len);
+    PJ_UNUSED_ARG(app_data);
     return PJ_SUCCESS;
 }
 
@@ -2852,7 +3002,8 @@ int ice_rx_data_stop_test(void)
     fnd = pj_str((char*)"Hhost");
     status = pj_ice_sess_add_cand(s.ice, 1, WVP_TP_ID, PJ_ICE_CAND_TYPE_HOST,
                                   65535, &fnd, &addr, &addr, &addr,
-                                  pj_sockaddr_get_len(&addr), &cand_id);
+                                  pj_sockaddr_get_len(&addr), &cand_id,
+                                  PJ_CAND_UDP);
     if (status != PJ_SUCCESS) { rc = -23; goto on_return; }
 
     status = pj_ice_sess_on_rx_pkt(s.ice, 1, WVP_TP_ID, pkt, sizeof(pkt),
