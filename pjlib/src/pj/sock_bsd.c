@@ -14,7 +14,7 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, write to the Free Software
- * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA 
+ * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 #include <pj/sock.h>
 #include <pj/os.h>
@@ -42,6 +42,14 @@
 #   define OS_SOCK(s)   (s)
 #else
 #   define OS_SOCK(s)   ((int)(s))
+#endif
+
+#if !defined(SOL_TCP) && defined(IPPROTO_TCP)
+#  define SOL_TCP IPPROTO_TCP
+#endif
+/* Darwin and Windows both call the idle timer TCP_KEEPALIVE. */
+#if !defined(TCP_KEEPIDLE) && defined(TCP_KEEPALIVE)
+#  define TCP_KEEPIDLE TCP_KEEPALIVE
 #endif
 
 /*
@@ -186,7 +194,32 @@ const pj_uint16_t PJ_IPV6_TCLASS = 0xFFFF;
 const pj_uint16_t PJ_SO_TYPE    = SO_TYPE;
 const pj_uint16_t PJ_SO_RCVBUF  = SO_RCVBUF;
 const pj_uint16_t PJ_SO_SNDBUF  = SO_SNDBUF;
+const pj_uint16_t PJ_SO_KEEPALIVE = SO_KEEPALIVE;
 const pj_uint16_t PJ_TCP_NODELAY= TCP_NODELAY;
+#ifdef TCP_KEEPIDLE
+const pj_uint16_t PJ_TCP_KEEPIDLE = TCP_KEEPIDLE;
+#else
+const pj_uint16_t PJ_TCP_KEEPIDLE = 0xFFFF;
+#endif
+#ifdef TCP_KEEPINTVL
+const pj_uint16_t PJ_TCP_KEEPINTVL = TCP_KEEPINTVL;
+#else
+const pj_uint16_t PJ_TCP_KEEPINTVL = 0xFFFF;
+#endif
+#ifdef TCP_KEEPCNT
+const pj_uint16_t PJ_TCP_KEEPCNT = TCP_KEEPCNT;
+#else
+const pj_uint16_t PJ_TCP_KEEPCNT = 0xFFFF;
+#endif
+#ifdef TCP_USER_TIMEOUT
+const pj_uint16_t PJ_TCP_USER_TIMEOUT = TCP_USER_TIMEOUT;
+#elif !defined(PJ_WIN32) && !defined(PJ_WIN64)
+/* Linux value, for toolchains whose headers predate the option. */
+const pj_uint16_t PJ_TCP_USER_TIMEOUT = 18;
+#else
+/* Windows has no equivalent optname; TCP_MAXRT is used instead. */
+const pj_uint16_t PJ_TCP_USER_TIMEOUT = 0xFFFF;
+#endif
 const pj_uint16_t PJ_SO_REUSEADDR= SO_REUSEADDR;
 #ifdef SO_NOSIGPIPE
 const pj_uint16_t PJ_SO_NOSIGPIPE = SO_NOSIGPIPE;
@@ -296,7 +329,7 @@ PJ_DEF(char*) pj_inet_ntoa(pj_in_addr inaddr)
 /*
  * This function converts the Internet host address cp from the standard
  * numbers-and-dots notation into binary data and stores it in the structure
- * that inp points to. 
+ * that inp points to.
  */
 PJ_DEF(int) pj_inet_aton(const pj_str_t *cp, pj_in_addr *inp)
 {
@@ -343,7 +376,7 @@ PJ_DEF(pj_status_t) pj_inet_pton(int af, const pj_str_t *src, void *dst)
     PJ_ASSERT_RETURN(af==PJ_AF_INET || af==PJ_AF_INET6, PJ_EAFNOTSUP);
     PJ_ASSERT_RETURN(src && src->slen && dst, PJ_EINVAL);
 
-    /* Initialize output with PJ_IN_ADDR_NONE for IPv4 (to be 
+    /* Initialize output with PJ_IN_ADDR_NONE for IPv4 (to be
      * compatible with pj_inet_aton()
      */
     if (af==PJ_AF_INET) {
@@ -533,12 +566,89 @@ PJ_DEF(const pj_str_t*) pj_gethostname(void)
     return &hostname;
 }
 
+
+/*
+ * TCP options applied to every stream socket.
+ *
+ * The keepalive defaults of both Linux and Windows are two hours of idle time,
+ * which is useless for noticing a peer that disappeared without closing the
+ * connection. Probe far more aggressively instead. See PJ_TCP_KEEPALIVE_IDLE
+ * and friends in <pj/config.h> to tune this.
+ */
+/* Shorthand, since every option below is a TCP-level int. */
+static pj_status_t set_tcp_opt(pj_sock_t sock, pj_uint16_t optname,
+                               pj_int32_t val)
+{
+    return pj_sock_setsockopt(sock, pj_SOL_TCP(), optname, &val, sizeof(val));
+}
+
+/*
+ * Apply the options PJ wants on a newly created stream socket. Both
+ * pj_sock_socket() implementations call this, so no platform can quietly end
+ * up with a different set. Failures are ignored: an option the running system
+ * rejects must not stop the socket from being created.
+ */
+static void apply_stream_socket_options(pj_sock_t sock, int type)
+{
+    pj_int32_t val;
+
+    if ((type & 0xF) != pj_SOCK_STREAM())
+        return;
+
+#ifdef SO_NOSIGPIPE
+    val = 1;
+    pj_sock_setsockopt(sock, pj_SOL_SOCKET(), pj_SO_NOSIGPIPE(),
+                       &val, sizeof(val));
+#endif
+
+    /* Disable output buffering on the TCP socket to reduce latency. */
+    set_tcp_opt(sock, pj_TCP_NODELAY(), 1);
+
+    val = 1;
+    pj_sock_setsockopt(sock, pj_SOL_SOCKET(), pj_SO_KEEPALIVE(),
+                       &val, sizeof(val));
+
+    /*
+     * Guarded one by one rather than as a group: a platform that offers only
+     * some of them, an older Apple SDK for instance, should still get those.
+     * On Windows these need Windows 10 1703 for TCP_KEEPCNT and 1709 for the
+     * other two, which is below the minimum this is built for.
+     */
+#ifdef TCP_KEEPIDLE
+    set_tcp_opt(sock, pj_TCP_KEEPIDLE(), PJ_TCP_KEEPALIVE_IDLE);
+#endif
+#ifdef TCP_KEEPINTVL
+    set_tcp_opt(sock, pj_TCP_KEEPINTVL(), PJ_TCP_KEEPALIVE_INTERVAL);
+#endif
+#ifdef TCP_KEEPCNT
+    set_tcp_opt(sock, pj_TCP_KEEPCNT(), PJ_TCP_KEEPALIVE_COUNT);
+#endif
+
+    /*
+     * Bound how long unacknowledged data may stay outstanding before the
+     * connection is dropped. This is the timer that actually detects a peer
+     * that stopped answering, since it fires whenever anything is in flight.
+     *
+     * Windows is left on its own default on purpose, even though it offers
+     * an equivalent in TCP_MAXRT. Its default gives up sooner than the value
+     * wanted here: measured on Windows 11, a segment that is never
+     * acknowledged is retransmitted six times over 19.2s before the stack
+     * aborts the connection, whereas the POSIX default is closer to fifteen
+     * minutes. Setting TCP_MAXRT to PJ_TCP_RETRANSMIT_TIMEOUT would raise
+     * 19.2s to 30s and so delay detection rather than speed it up.
+     */
+#if !defined(PJ_WIN32) && !defined(PJ_WIN64)
+    set_tcp_opt(sock, pj_TCP_USER_TIMEOUT(), PJ_TCP_RETRANSMIT_TIMEOUT * 1000);
+#endif
+}
+
+
 #if defined(PJ_WIN32) || defined(PJ_WIN64)
 /*
  * Create new socket/endpoint for communication and returns a descriptor.
  */
-PJ_DEF(pj_status_t) pj_sock_socket(int af, 
-                                   int type, 
+PJ_DEF(pj_status_t) pj_sock_socket(int af,
+                                   int type,
                                    int proto,
                                    pj_sock_t *sock)
 {
@@ -546,7 +656,7 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
 
     /* Sanity checks. */
     PJ_ASSERT_RETURN(sock!=NULL, PJ_EINVAL);
-    PJ_ASSERT_RETURN((SOCKET)PJ_INVALID_SOCKET==INVALID_SOCKET, 
+    PJ_ASSERT_RETURN((SOCKET)PJ_INVALID_SOCKET==INVALID_SOCKET,
                      (*sock=PJ_INVALID_SOCKET, PJ_EINVAL));
 
 #if !PJ_HAS_TCP
@@ -561,9 +671,9 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
 
     *sock = WSASocket(af, type, proto, NULL, 0, WSA_FLAG_OVERLAPPED);
 
-    if (*sock == PJ_INVALID_SOCKET) 
+    if (*sock == PJ_INVALID_SOCKET)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
-    
+
 #if PJ_SOCK_DISABLE_WSAECONNRESET && \
     (!defined(PJ_WIN32_WINCE) || PJ_WIN32_WINCE==0)
 
@@ -590,6 +700,8 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
     }
 #endif
 
+    apply_stream_socket_options(*sock, type);
+
     return PJ_SUCCESS;
 }
 
@@ -597,9 +709,9 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
 /*
  * Create new socket/endpoint for communication and returns a descriptor.
  */
-PJ_DEF(pj_status_t) pj_sock_socket(int af, 
-                                   int type, 
-                                   int proto, 
+PJ_DEF(pj_status_t) pj_sock_socket(int af,
+                                   int type,
+                                   int proto,
                                    pj_sock_t *sock)
 {
     int type0 = type;
@@ -608,7 +720,7 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
 
     /* Sanity checks. */
     PJ_ASSERT_RETURN(sock!=NULL, PJ_EINVAL);
-    PJ_ASSERT_RETURN(PJ_INVALID_SOCKET==-1, 
+    PJ_ASSERT_RETURN(PJ_INVALID_SOCKET==-1,
                      (*sock=PJ_INVALID_SOCKET, PJ_EINVAL));
 
 #if !PJ_HAS_TCP
@@ -633,13 +745,10 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
     if (*sock == PJ_INVALID_SOCKET)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else {
-        pj_int32_t val = 1;
-        if ((type & 0xF) == pj_SOCK_STREAM()) {
-            pj_sock_setsockopt(*sock, pj_SOL_SOCKET(), pj_SO_NOSIGPIPE(),
-                               &val, sizeof(val));
-        }
+        apply_stream_socket_options(*sock, type);
 #if defined(PJ_SOCK_HAS_IPV6_V6ONLY) && PJ_SOCK_HAS_IPV6_V6ONLY != 0
         if (af == PJ_AF_INET6) {
+            pj_int32_t val = 1;
             pj_sock_setsockopt(*sock, PJ_SOL_IPV6, IPV6_V6ONLY,
                                &val, sizeof(val));
         }
@@ -647,7 +756,8 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
 #if defined(PJ_IPHONE_OS_HAS_MULTITASKING_SUPPORT) && \
     PJ_IPHONE_OS_HAS_MULTITASKING_SUPPORT!=0
         if ((type & 0xF) == pj_SOCK_DGRAM()) {
-            pj_sock_setsockopt(*sock, pj_SOL_SOCKET(), SO_NOSIGPIPE, 
+            pj_int32_t val = 1;
+            pj_sock_setsockopt(*sock, pj_SOL_SOCKET(), SO_NOSIGPIPE,
                                &val, sizeof(val));
         }
 #endif
@@ -664,7 +774,7 @@ PJ_DEF(pj_status_t) pj_sock_socket(int af,
 /*
  * Bind socket.
  */
-PJ_DEF(pj_status_t) pj_sock_bind( pj_sock_t sock, 
+PJ_DEF(pj_status_t) pj_sock_bind( pj_sock_t sock,
                                   const pj_sockaddr_t *addr,
                                   int len)
 {
@@ -684,7 +794,7 @@ PJ_DEF(pj_status_t) pj_sock_bind( pj_sock_t sock,
 /*
  * Bind socket.
  */
-PJ_DEF(pj_status_t) pj_sock_bind_in( pj_sock_t sock, 
+PJ_DEF(pj_status_t) pj_sock_bind_in( pj_sock_t sock,
                                      pj_uint32_t addr32,
                                      pj_uint16_t port)
 {
@@ -795,7 +905,7 @@ PJ_DEF(pj_status_t) pj_sock_sendto(pj_sock_t sock,
 {
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(len, PJ_EINVAL);
-    
+
     CHECK_ADDR_LEN(to, tolen);
 
 #ifdef MSG_NOSIGNAL
@@ -803,12 +913,12 @@ PJ_DEF(pj_status_t) pj_sock_sendto(pj_sock_t sock,
     flags |= MSG_NOSIGNAL;
 #endif
 
-    *len = sendto(OS_SOCK(sock), (const char*)buf, (int)(*len), flags, 
+    *len = sendto(OS_SOCK(sock), (const char*)buf, (int)(*len), flags,
                   (const struct sockaddr*)to, tolen);
 
-    if (*len < 0) 
+    if (*len < 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
-    else 
+    else
         return PJ_SUCCESS;
 }
 
@@ -825,7 +935,7 @@ PJ_DEF(pj_status_t) pj_sock_recv(pj_sock_t sock,
 
     *len = recv(OS_SOCK(sock), (char*)buf, (int)(*len), flags);
 
-    if (*len < 0) 
+    if (*len < 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else
         return PJ_SUCCESS;
@@ -844,10 +954,10 @@ PJ_DEF(pj_status_t) pj_sock_recvfrom(pj_sock_t sock,
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(buf && len, PJ_EINVAL);
 
-    *len = recvfrom(OS_SOCK(sock), (char*)buf, (int)(*len), flags, 
+    *len = recvfrom(OS_SOCK(sock), (char*)buf, (int)(*len), flags,
                     (struct sockaddr*)from, (socklen_t*)fromlen);
 
-    if (*len < 0) 
+    if (*len < 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else {
         if (from) {
@@ -887,12 +997,12 @@ PJ_DEF(pj_status_t) pj_sock_setsockopt( pj_sock_t sock,
 {
     int status;
     PJ_CHECK_STACK();
-    
+
 #if (defined(PJ_WIN32) && PJ_WIN32) || (defined(PJ_SUNOS) && PJ_SUNOS)
     /* Some opt may still need int value (e.g:SO_EXCLUSIVEADDRUSE in win32). */
-    status = setsockopt(sock, 
-                     level, 
-                     ((optname&0xff00)==0xff00)?(int)optname|0xffff0000:optname,                     
+    status = setsockopt(sock,
+                     level,
+                     ((optname&0xff00)==0xff00)?(int)optname|0xffff0000:optname,
                      (const char*)optval, optlen);
 #else
     status = setsockopt(OS_SOCK(sock), level, optname, (const char*)optval,
@@ -917,12 +1027,12 @@ PJ_DEF(pj_status_t) pj_sock_setsockopt_params( pj_sock_t sockfd,
     pj_status_t retval = PJ_SUCCESS;
     PJ_CHECK_STACK();
     PJ_ASSERT_RETURN(params, PJ_EINVAL);
-    
+
     for (;i<params->cnt && i<PJ_MAX_SOCKOPT_PARAMS;++i) {
-        pj_status_t status = pj_sock_setsockopt(sockfd, 
+        pj_status_t status = pj_sock_setsockopt(sockfd,
                                         (pj_uint16_t)params->options[i].level,
                                         (pj_uint16_t)params->options[i].optname,
-                                        params->options[i].optval, 
+                                        params->options[i].optval,
                                         params->options[i].optlen);
         if (status != PJ_SUCCESS) {
             retval = status;
@@ -993,19 +1103,19 @@ PJ_DEF(pj_status_t) pj_sock_accept( pj_sock_t serverfd,
         PJ_SOCKADDR_SET_LEN(addr, *addrlen);
     }
 #endif
-    
+
     *newsock = accept(OS_SOCK(serverfd), (struct sockaddr*)addr,
                       (socklen_t*)addrlen);
     if (*newsock==PJ_INVALID_SOCKET)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
     else {
-        
+
 #if defined(PJ_SOCKADDR_HAS_LEN) && PJ_SOCKADDR_HAS_LEN!=0
         if (addr) {
             PJ_SOCKADDR_RESET_LEN(addr);
         }
 #endif
-            
+
         return PJ_SUCCESS;
     }
 }
