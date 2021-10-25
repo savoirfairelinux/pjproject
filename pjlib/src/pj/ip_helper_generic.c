@@ -27,6 +27,7 @@
 
 #if defined(PJ_LINUX) && PJ_LINUX!=0
 /* The following headers are used to get DEPRECATED addresses */
+#include <pj/os.h>
 #include <arpa/inet.h>
 #include <asm/types.h>
 #include <linux/netlink.h>
@@ -100,6 +101,13 @@ static pj_status_t if_enum_by_af(int af,
             TRACE_((THIS_FILE, "  interface is not running"));
             continue; /* Skip when interface is not running */
         }
+
+#if defined(PJ_DARWINOS) && PJ_DARWINOS != 0 && TARGET_OS_IPHONE
+	if (it->ifa_flags & IFF_POINTOPOINT) {
+	    TRACE_((THIS_FILE, "  point to point interface"));
+	    continue; /* Skip point to point interface */
+	}
+#endif
 
 #if PJ_IP_HELPER_IGNORE_LOOPBACK_IF
         if (it->ifa_flags & IFF_LOOPBACK) {
@@ -230,6 +238,13 @@ static pj_status_t if_enum_by_af(int af,
             continue; /* Skip when interface is not running */
         }
 
+#if defined(PJ_DARWINOS) && PJ_DARWINOS != 0 && TARGET_OS_IPHONE
+	if (iff.ifr_flags & IFF_POINTOPOINT) {
+	    TRACE_((THIS_FILE, "  point to point interface"));
+	    continue; /* Skip point to point interface */
+	}
+#endif
+
 #if PJ_IP_HELPER_IGNORE_LOOPBACK_IF
         if (iff.ifr_flags & IFF_LOOPBACK) {
             TRACE_((THIS_FILE, "  loopback interface"));
@@ -322,10 +337,17 @@ static pj_status_t if_enum_by_af(int af, unsigned *p_cnt, pj_sockaddr ifs[])
             continue; /* Skip when interface is down */
         }
 
-        if ((ifreq.ifr_flags & IFF_RUNNING)==0) {
+	if ((ifreq.ifr_flags & IFF_RUNNING)==0) {
             TRACE_((THIS_FILE, "  interface is not running"));
             continue; /* Skip when interface is not running */
         }
+
+#if defined(PJ_DARWINOS) && PJ_DARWINOS != 0 && TARGET_OS_IPHONE
+	if (ifreq.ifr_flags & IFF_POINTOPOINT) {
+	    TRACE_((THIS_FILE, "  point to point interface"));
+	    continue; /* Skip point to point interface */
+	}
+#endif
 
 #if PJ_IP_HELPER_IGNORE_LOOPBACK_IF
         if (ifreq.ifr_flags & IFF_LOOPBACK) {
@@ -476,116 +498,126 @@ PJ_DEF(pj_status_t) pj_enum_ip_route(unsigned *p_cnt,
 }
 
 #if defined(PJ_LINUX) && PJ_LINUX!=0
-static pj_status_t get_ipv6_deprecated(unsigned *count, pj_sockaddr addr[])
+PJ_DEF(pj_status_t) pj_enum_deprecated_ipv6(unsigned *count, pj_sockaddr addr[])
 {
     struct {
-        struct nlmsghdr        nlmsg_info;
-        struct ifaddrmsg    ifaddrmsg_info;
-    } netlink_req;
-    long pagesize;
+        struct nlmsghdr hdr;
+        struct ifaddrmsg ifa;
+    } req;
+    union {
+        struct nlmsghdr align;
+        char bytes[8192];
+    } buf;
+    struct sockaddr_nl kernel = {0};
+    pj_timestamp start, now;
+    pj_status_t status;
+    unsigned n = 0, capacity;
     int fd;
-    int rtn;
-    char *read_buffer;
-    size_t idx = 0;
 
-    pagesize = sysconf(_SC_PAGESIZE);
-    if (pagesize <= 0)
-        pagesize = 4096; /* Assume pagesize is 4096 if sysconf() failed */
-
-    fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    PJ_ASSERT_RETURN(count && addr, PJ_EINVAL);
+    capacity = *count;
+    *count = 0;
+    fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0)
         return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
 
-    bzero(&netlink_req, sizeof(netlink_req));
-
-    netlink_req.nlmsg_info.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg));
-    netlink_req.nlmsg_info.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-    netlink_req.nlmsg_info.nlmsg_type = RTM_GETADDR;
-    netlink_req.nlmsg_info.nlmsg_pid = getpid();
-    netlink_req.ifaddrmsg_info.ifa_family = AF_INET6;
-
-    rtn = send(fd, &netlink_req, netlink_req.nlmsg_info.nlmsg_len, 0);
-    if (rtn < 0) {
-        close(fd);
-        return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
+    kernel.nl_family = AF_NETLINK;
+    pj_bzero(&req, sizeof(req));
+    req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifa));
+    req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.hdr.nlmsg_type = RTM_GETADDR;
+    req.hdr.nlmsg_seq = 1;
+    req.ifa.ifa_family = AF_INET6;
+    status = pj_get_timestamp(&start);
+    if (status != PJ_SUCCESS)
+        goto out;
+    if (sendto(fd, &req, req.hdr.nlmsg_len, MSG_DONTWAIT,
+               (struct sockaddr *)&kernel, sizeof(kernel)) < 0)
+    {
+        status = PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
+        goto out;
     }
 
-    read_buffer = (char*)alloca(pagesize);
+    for (;;) {
+        struct nlmsghdr *msg;
+        struct timeval tv;
+        pj_uint32_t ms;
+        int left;
 
-    while(1) {
-        struct nlmsghdr *nlmsg_ptr;
-        int nlmsg_len;
-        int read_size;
-
-        bzero(read_buffer, pagesize);
-        read_size = recv(fd, read_buffer, pagesize, 0);
-        if (read_size < 0) {
-            close(fd);
-            return PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
+        status = pj_get_timestamp(&now);
+        if (status != PJ_SUCCESS)
+            goto out;
+        ms = pj_elapsed_msec(&start, &now);
+        if (ms >= 1000) {
+            status = PJ_ETIMEDOUT;
+            goto out;
         }
-
-        nlmsg_ptr = (struct nlmsghdr *) read_buffer;
-        nlmsg_len = read_size;
-
-        if (nlmsg_len < (int)sizeof (struct nlmsghdr)) {
-            close(fd);
-            return PJ_ETOOSMALL;
+        tv.tv_sec = (1000 - ms) / 1000;
+        tv.tv_usec = ((1000 - ms) % 1000) * 1000;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+            status = PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
+            goto out;
         }
-
-        for(; NLMSG_OK(nlmsg_ptr, nlmsg_len);
-            nlmsg_ptr = NLMSG_NEXT(nlmsg_ptr, nlmsg_len))
+        left = recv(fd, buf.bytes, sizeof(buf.bytes), MSG_TRUNC);
+        if (left < 0) {
+            status = PJ_RETURN_OS_ERROR(pj_get_native_netos_error());
+            goto out;
+        }
+        status = PJ_ETOOSMALL;
+        if (left < (int)sizeof(*msg) || left > (int)sizeof(buf.bytes))
+            goto out;
+        for (msg = (struct nlmsghdr *)buf.bytes; NLMSG_OK(msg, left);
+             msg = NLMSG_NEXT(msg, left))
         {
-            struct ifaddrmsg *ifaddrmsg_ptr;
-            struct rtattr *rtattr_ptr;
-            int ifaddrmsg_len;
-
-            if (nlmsg_ptr->nlmsg_type == NLMSG_DONE)
-                goto on_return;
-
-            ifaddrmsg_ptr = (struct ifaddrmsg*)NLMSG_DATA(nlmsg_ptr);
-
-            if (ifaddrmsg_ptr->ifa_flags & IFA_F_DEPRECATED ||
-                ifaddrmsg_ptr->ifa_flags & IFA_F_TENTATIVE)
-            {
-                rtattr_ptr = (struct rtattr*)IFA_RTA(ifaddrmsg_ptr);
-                ifaddrmsg_len = IFA_PAYLOAD(nlmsg_ptr);
-
-                for(;RTA_OK(rtattr_ptr, ifaddrmsg_len);
-                    rtattr_ptr = RTA_NEXT(rtattr_ptr, ifaddrmsg_len))
-                {
-                    switch(rtattr_ptr->rta_type) {
-                    case IFA_ADDRESS:
-                    {
-                        /* Check if addr can contain more data */
-                        char deprecatedAddr[PJ_INET6_ADDRSTRLEN];
-                        pj_str_t pj_addr_str;
-
-                        if (idx >= *count)
-                            break;
-                        /* Store deprecated IP */
-                        inet_ntop(ifaddrmsg_ptr->ifa_family,
-                                  RTA_DATA(rtattr_ptr),
-                                  deprecatedAddr,
-                                  sizeof(deprecatedAddr));
-                        pj_cstr(&pj_addr_str, deprecatedAddr);
-                        pj_sockaddr_init(pj_AF_INET6(), &addr[idx],
-                                         &pj_addr_str, 0);
-                        ++idx;
-                        break;
-                    }
-                    default:
-                        break;
-                    }
+            struct ifaddrmsg *ifa;
+            struct rtattr *attr;
+            int len;
+            if (msg->nlmsg_seq != req.hdr.nlmsg_seq)
+                continue;
+            if (msg->nlmsg_flags & NLM_F_DUMP_INTR ||
+                msg->nlmsg_type == NLMSG_ERROR ||
+                msg->nlmsg_type == NLMSG_OVERRUN) {
+                status = PJ_EUNKNOWN;
+                goto out;
+            }
+            if (msg->nlmsg_type == NLMSG_DONE) {
+                int err = 0;
+                if (NLMSG_PAYLOAD(msg, 0) >= sizeof(err))
+                    pj_memcpy(&err, NLMSG_DATA(msg), sizeof(err));
+                if (err) {
+                    status = PJ_RETURN_OS_ERROR(-err);
+                    goto out;
                 }
+                *count = n;
+                status = PJ_SUCCESS;
+                goto out;
+            }
+            if (msg->nlmsg_type != RTM_NEWADDR)
+                continue;
+            if (msg->nlmsg_len < NLMSG_LENGTH(sizeof(*ifa)))
+                goto out;
+            ifa = NLMSG_DATA(msg);
+            if (ifa->ifa_family != AF_INET6 ||
+                !(ifa->ifa_flags & (IFA_F_DEPRECATED | IFA_F_TENTATIVE)))
+                continue;
+            len = IFA_PAYLOAD(msg);
+            for (attr = IFA_RTA(ifa); RTA_OK(attr, len);
+                 attr = RTA_NEXT(attr, len)) {
+                if (attr->rta_type != IFA_ADDRESS)
+                    continue;
+                if (n == capacity || RTA_PAYLOAD(attr) != sizeof(pj_in6_addr))
+                    goto out;
+                pj_sockaddr_init(pj_AF_INET6(), &addr[n], NULL, 0);
+                pj_memcpy(&addr[n++].ipv6.sin6_addr, RTA_DATA(attr),
+                          sizeof(pj_in6_addr));
             }
         }
+        if (left != 0)
+            goto out;
     }
-
-on_return:
+out:
     close(fd);
-    *count = idx;
-
-    return PJ_SUCCESS;
+    return status;
 }
 #endif
 
@@ -613,7 +645,7 @@ PJ_DEF(pj_status_t) pj_enum_ip_interface2( const pj_enum_ip_option *opt,
         unsigned i;
         pj_status_t status;
 
-        status = get_ipv6_deprecated(&deprecatedCount, deprecatedAddrs);
+        status = pj_enum_deprecated_ipv6(&deprecatedCount, deprecatedAddrs);
         if (status != PJ_SUCCESS)
             return status;
 

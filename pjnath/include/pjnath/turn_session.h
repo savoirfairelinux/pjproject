@@ -228,6 +228,14 @@ PJ_STATIC_ASSERT(sizeof(pj_turn_channel_data) == 4,
 #pragma pack()
 
 
+typedef pj_status_t pj_turn_send_pkt_cb(pj_turn_session *sess,
+                                        const pj_uint8_t *pkt,
+                                        unsigned pkt_len,
+                                        const pj_sockaddr_t *dst_addr,
+                                        unsigned addr_len,
+                                        unsigned *sent_size,
+                                        unsigned original_size);
+
 /**
  * Callback to receive events from TURN session.
  */
@@ -255,6 +263,28 @@ typedef struct pj_turn_session_cb
                                unsigned pkt_len,
                                const pj_sockaddr_t *dst_addr,
                                unsigned addr_len);
+
+    /**
+     * This callback will be called by the TURN session whenever it
+     * needs to send outgoing data. If omitted, on_send_pkt is used.
+     *
+     * The difference with on_send_pkt is that this function returns
+     * the size of the packet actually sent to predict when a busy will
+     * occurs. Indeed, activesock send the data asynchronously. When the
+     * data are actually sent, on_data_sent will be triggered.
+     *
+     * @param sess		The TURN session.
+     * @param pkt		The packet/data to be sent.
+     * @param pkt_len		Length of the packet/data.
+     * @param dst_addr		Destination address of the packet.
+     * @param addr_len		Length of the destination address.
+     * @param send_size		Length sent.
+     * @param original_size	The length of the packet without the HEADER
+     *
+     * @return			The callback should return the status of the
+     *				send operation.
+     */
+    pj_turn_send_pkt_cb *on_send_pkt2;
 
     /**
      * This callback will be called by the TURN session whenever it
@@ -625,6 +655,7 @@ PJ_DECL(pj_status_t) pj_turn_session_shutdown2(pj_turn_session *sess,
 PJ_DECL(pj_status_t) pj_turn_session_destroy(pj_turn_session *sess,
                                              pj_status_t last_err);
 
+PJ_DECL(pj_turn_state_t) pj_turn_session_get_state(pj_turn_session *sess);
 
 /**
  * Get the information about this TURN session and the allocation, if
@@ -835,6 +866,62 @@ PJ_DECL(pj_status_t) pj_turn_session_sendto(pj_turn_session *sess,
                                             unsigned pkt_len,
                                             const pj_sockaddr_t *peer_addr,
                                             unsigned addr_len);
+
+/**
+ * Send a data to the specified peer address via the TURN relay. This
+ * function will encapsulate the data as STUN Send Indication or TURN
+ * ChannelData packet and send the message to the TURN server. The TURN
+ * server then will send the data to the peer.
+ *
+ * The allocation (pj_turn_session_alloc()) must have been successfully
+ * created before application can relay any data.
+ *
+ * Since TURN session is transport independent, this function will
+ * ultimately call \a on_send_pkt() callback to request the application
+ * to actually send the packet containing the data to the TURN server.
+ *
+ * The difference with pj_turn_session_sendto is that this function returns
+ * the size of the packet actually sent to predict when a busy will
+ * occurs. Indeed, activesock send the data asynchronously. When the
+ * data are actually sent, on_data_sent will be triggered.
+ *
+ * @param sess		The TURN client session.
+ * @param pkt		The data/packet to be sent to peer.
+ * @param pkt_len	Length of the data.
+ * @param peer_addr	The remote peer address (the ultimate destination
+ *			of the data, and not the TURN server address).
+ * @param addr_len	Length of the address.
+ * @param sent		The size of the packet actually sent
+ *
+ * @return		PJ_SUCCESS if the operation has been successful,
+ *			or the appropriate error code on failure.
+ */
+PJ_DECL(pj_status_t) pj_turn_session_sendto2(pj_turn_session *sess,
+                                             const pj_uint8_t *pkt,
+                                             unsigned pkt_len,
+                                             const pj_sockaddr_t *peer_addr,
+                                             unsigned addr_len,
+                                             unsigned *sent);
+
+/**
+ * Send application or internal data to a peer through TURN.
+ *
+ * @param sess          The TURN client session.
+ * @param pkt           The data/packet to send.
+ * @param pkt_len       Length of the data.
+ * @param peer_addr     The remote peer address.
+ * @param addr_len      Length of the address.
+ * @param sent          Optional number of payload bytes written.
+ * @param sender        Optional sender for this packet only. TURN signalling
+ *                      generated while relaying still uses its own callback.
+ */
+PJ_DECL(pj_status_t) pj_turn_session_sendto3(pj_turn_session *sess,
+                                             const pj_uint8_t *pkt,
+                                             unsigned pkt_len,
+                                             const pj_sockaddr_t *peer_addr,
+                                             unsigned addr_len,
+                                             unsigned *sent,
+                                             pj_turn_send_pkt_cb *sender);
 
 /**
  * Optionally establish channel binding for the specified a peer address.
