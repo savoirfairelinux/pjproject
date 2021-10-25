@@ -241,6 +241,9 @@ static int test_inner(int argc, char *argv[])
 #if INCLUDE_ICE_TEST
     for (i=0; i<ICE_TEST_START_ARRAY+ICE_TEST_ARRAY_COUNT; ++i)
         UT_ADD_TEST1(&test_app.ut_app, ice_test, (void*)(intptr_t)i, 0);
+#if !PJ_IOQUEUE_FAST_TRACK
+    UT_ADD_TEST(&test_app.ut_app, ice_send_queue_test, 0);
+#endif
 #endif
 
 #if INCLUDE_TRICKLE_ICE_TEST

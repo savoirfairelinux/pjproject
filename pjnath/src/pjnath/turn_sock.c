@@ -14,7 +14,7 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, write to the Free Software
- * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA 
+ * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 #include <pjnath/turn_sock.h>
 #include <pjnath/errno.h>
@@ -61,6 +61,8 @@ typedef struct tcp_data_conn_t
 
     pj_activesock_t     *asock;         /* Active socket.               */
     pj_ioqueue_op_key_t  send_key;
+    pj_ioqueue_op_key_t  control_send_key;
+    pj_ioqueue_op_key_t  int_send_key;
 
     pj_turn_sock        *turn_sock;     /* TURN socket parent.          */
     unsigned             gen;           /* Bumped by dataconn_cleanup() */
@@ -103,13 +105,20 @@ struct pj_turn_sock
 
     pj_ioqueue_op_key_t  send_key;
     pj_ioqueue_op_key_t  int_send_key;
-    unsigned             pkt_len;
-    unsigned             body_len;
+    pj_ioqueue_op_key_t  control_send_key;
+    unsigned             send_overhead;
 
     /* Data connection, when peer_conn_type==PJ_TURN_TP_TCP (RFC 6062) */
     unsigned             data_conn_cnt;
     tcp_data_conn_t      data_conn[PJ_TURN_MAX_TCP_CONN_CNT];
+
 };
+
+typedef enum {
+    TURN_SEND_APP_DATA,
+    TURN_SEND_INTERNAL,
+    TURN_SEND_CONTROL
+} turn_send_type;
 
 
 /*
@@ -125,6 +134,8 @@ static pj_status_t turn_on_stun_send_pkt(pj_turn_session *sess,
                                          unsigned pkt_len,
                                          const pj_sockaddr_t *dst_addr,
                                          unsigned dst_addr_len);
+static pj_turn_send_pkt_cb turn_on_send_pkt2;
+static pj_turn_send_pkt_cb turn_on_send_control_pkt;
 static void turn_on_channel_bound(pj_turn_session *sess,
                                   const pj_sockaddr_t *peer_addr,
                                   unsigned addr_len,
@@ -134,7 +145,7 @@ static void turn_on_rx_data(pj_turn_session *sess,
                             unsigned pkt_len,
                             const pj_sockaddr_t *peer_addr,
                             unsigned addr_len);
-static void turn_on_state(pj_turn_session *sess, 
+static void turn_on_state(pj_turn_session *sess,
                           pj_turn_state_t old_state,
                           pj_turn_state_t new_state);
 static void turn_on_connection_attempt(pj_turn_session *sess,
@@ -266,7 +277,7 @@ PJ_DEF(void) pj_turn_sock_tls_cfg_wipe_keys(pj_turn_sock_tls_cfg *tls_cfg)
     wipe_buf(&tls_cfg->password);
     wipe_buf(&tls_cfg->ca_buf);
     wipe_buf(&tls_cfg->cert_buf);
-    wipe_buf(&tls_cfg->privkey_buf); 
+    wipe_buf(&tls_cfg->privkey_buf);
 }
 #endif
 
@@ -363,6 +374,7 @@ PJ_DEF(pj_status_t) pj_turn_sock_create(pj_stun_config *cfg,
     pj_bzero(&sess_cb, sizeof(sess_cb));
     sess_cb.on_send_pkt = &turn_on_send_pkt;
     sess_cb.on_stun_send_pkt = &turn_on_stun_send_pkt;
+	sess_cb.on_send_pkt2 = &turn_on_send_pkt2;
     sess_cb.on_channel_bound = &turn_on_channel_bound;
     sess_cb.on_rx_data = &turn_on_rx_data;
     sess_cb.on_state = &turn_on_state;
@@ -569,7 +581,7 @@ PJ_DEF(pj_status_t) pj_turn_sock_unlock(pj_turn_sock *turn_sock)
 }
 
 /*
- * Set STUN message logging for this TURN session. 
+ * Set STUN message logging for this TURN session.
  */
 PJ_DEF(void) pj_turn_sock_set_log( pj_turn_sock *turn_sock,
                                    unsigned flags)
@@ -603,7 +615,7 @@ PJ_DEF(pj_status_t) pj_turn_sock_alloc(pj_turn_sock *turn_sock,
 
     pj_grp_lock_acquire(turn_sock->grp_lock);
 
-    /* Copy alloc param. We will call session_alloc() only after the 
+    /* Copy alloc param. We will call session_alloc() only after the
      * server address has been resolved.
      */
     if (param) {
@@ -667,24 +679,46 @@ PJ_DEF(pj_status_t) pj_turn_sock_set_perm( pj_turn_sock *turn_sock,
 
 /*
  * Send packet.
- */ 
+ */
 PJ_DEF(pj_status_t) pj_turn_sock_sendto( pj_turn_sock *turn_sock,
                                         const pj_uint8_t *pkt,
                                         unsigned pkt_len,
                                         const pj_sockaddr_t *addr,
                                         unsigned addr_len)
 {
-    PJ_ASSERT_RETURN(turn_sock && addr && addr_len, PJ_EINVAL);
+    return pj_turn_sock_sendto3(turn_sock, pkt, pkt_len, addr, addr_len,
+                                NULL, PJ_TRUE);
+}
+
+PJ_DEF(pj_status_t) pj_turn_sock_sendto2( pj_turn_sock *turn_sock,
+                                          const pj_uint8_t *pkt,
+                                          unsigned pkt_len,
+                                          const pj_sockaddr_t *addr,
+                                          unsigned addr_len,
+                                          unsigned *sent)
+{
+    return pj_turn_sock_sendto3(turn_sock, pkt, pkt_len,
+                                addr, addr_len, sent, PJ_TRUE);
+}
+
+PJ_DEF(pj_status_t) pj_turn_sock_sendto3(pj_turn_sock *turn_sock,
+                                         const pj_uint8_t *pkt,
+                                         unsigned pkt_len,
+                                         const pj_sockaddr_t *peer_addr,
+                                         unsigned addr_len,
+                                         unsigned *sent,
+                                         pj_bool_t app_data)
+{
+    if (sent)
+        *sent = 0;
+    PJ_ASSERT_RETURN(turn_sock && peer_addr && addr_len, PJ_EINVAL);
 
     if (turn_sock->sess == NULL)
         return PJ_EINVALIDOP;
 
-    /* TURN session may add some headers to the packet, so we need
-     * to store our actual data length to be sent here.
-     */
-    turn_sock->body_len = pkt_len;
-    return pj_turn_session_sendto(turn_sock->sess, pkt, pkt_len, 
-                                  addr, addr_len);
+    return pj_turn_session_sendto3(turn_sock->sess, pkt, pkt_len, peer_addr,
+                                   addr_len, sent, app_data ? NULL :
+                                   &turn_on_send_control_pkt);
 }
 
 /*
@@ -765,6 +799,12 @@ static pj_bool_t on_connect_complete(pj_turn_sock *turn_sock,
         return PJ_FALSE;
     }
 
+    /* Check if session is being destroyed. */
+    if (pj_turn_session_get_state(turn_sock->sess) >= PJ_TURN_STATE_DESTROYING) {
+        pj_grp_lock_release(turn_sock->grp_lock);
+        return PJ_FALSE;
+    }
+
 #if PJ_HAS_SSL_SOCK
     if (status == PJ_SUCCESS && turn_sock->conn_type == PJ_TURN_TP_TLS)
         status = verify_server_cert(turn_sock);
@@ -788,10 +828,10 @@ static pj_bool_t on_connect_complete(pj_turn_sock *turn_sock,
     }
 
     /* Kick start pending read operation */
-    if (turn_sock->conn_type != PJ_TURN_TP_TLS) 
-        status = pj_activesock_start_read(turn_sock->active_sock, 
+    if (turn_sock->conn_type != PJ_TURN_TP_TLS)
+        status = pj_activesock_start_read(turn_sock->active_sock,
                                           turn_sock->pool,
-                                          turn_sock->setting.max_pkt_size, 
+                                          turn_sock->setting.max_pkt_size,
                                           0);
 #if PJ_HAS_SSL_SOCK
     else
@@ -808,6 +848,8 @@ static pj_bool_t on_connect_complete(pj_turn_sock *turn_sock,
     pj_ioqueue_op_key_init(&turn_sock->send_key, sizeof(turn_sock->send_key));
     pj_ioqueue_op_key_init(&turn_sock->int_send_key,
                            sizeof(turn_sock->int_send_key));
+    pj_ioqueue_op_key_init(&turn_sock->control_send_key,
+                           sizeof(turn_sock->control_send_key));
 
     /* Send Allocate request */
     status = pj_turn_session_alloc(turn_sock->sess, &turn_sock->alloc_param);
@@ -956,7 +998,7 @@ static unsigned has_packet(pj_turn_sock *turn_sock, const void *buf, pj_size_t b
         pj_memcpy(&cd, buf, sizeof(pj_turn_channel_data));
         cd.length = pj_ntohs(cd.length);
 
-        if (bufsize >= cd.length+sizeof(cd)) 
+        if (bufsize >= cd.length+sizeof(cd))
             return (cd.length+sizeof(cd)+3) & (~3);
         else
             return 0;
@@ -982,7 +1024,7 @@ static pj_bool_t on_data_read(pj_turn_sock *turn_sock,
          */
         unsigned pkt_len;
 
-        //PJ_LOG(5,(turn_sock->pool->obj_name, 
+        //PJ_LOG(5,(turn_sock->pool->obj_name,
         //        "Incoming data, %lu bytes total buffer", size));
 
         /* The session must be re-validated on every iteration, as processing
@@ -997,11 +1039,11 @@ static pj_bool_t on_data_read(pj_turn_sock *turn_sock,
             pj_size_t parsed_len;
             //const pj_uint8_t *pkt = (const pj_uint8_t*)data;
 
-            //PJ_LOG(5,(turn_sock->pool->obj_name, 
-            //        "Packet start: %02X %02X %02X %02X", 
+            //PJ_LOG(5,(turn_sock->pool->obj_name,
+            //        "Packet start: %02X %02X %02X %02X",
             //        pkt[0], pkt[1], pkt[2], pkt[3]));
 
-            //PJ_LOG(5,(turn_sock->pool->obj_name, 
+            //PJ_LOG(5,(turn_sock->pool->obj_name,
             //        "Processing %lu bytes packet of %lu bytes total buffer",
             //        pkt_len, size));
 
@@ -1022,7 +1064,7 @@ static pj_bool_t on_data_read(pj_turn_sock *turn_sock,
             }
             size = *remainder;
 
-            //PJ_LOG(5,(turn_sock->pool->obj_name, 
+            //PJ_LOG(5,(turn_sock->pool->obj_name,
             //        "Buffer size now %lu bytes", size));
         }
 
@@ -1064,18 +1106,23 @@ static pj_bool_t on_data_sent(pj_turn_sock *turn_sock,
                               pj_ioqueue_op_key_t *send_key,
                               pj_ssize_t sent)
 {
+    pj_ssize_t body_sent = sent;
+
     /* Don't report to callback if this is internal message. */
-    if (send_key == &turn_sock->int_send_key) {
+    if (send_key == &turn_sock->int_send_key ||
+        send_key == &turn_sock->control_send_key)
+    {
         return PJ_TRUE;
     }
 
-    if (turn_sock->cb.on_data_sent) {
-        pj_ssize_t header_len, sent_size;
+    if (send_key == &turn_sock->send_key && sent > 0)
+    {
+        pj_ssize_t header_len = turn_sock->send_overhead;
+        body_sent = sent > header_len ? sent - header_len : 0;
+    }
 
-        /* Remove the length of packet header from sent size. */
-        header_len = turn_sock->pkt_len - turn_sock->body_len;
-        sent_size = (sent > header_len)? (sent - header_len) : 0;
-        (*turn_sock->cb.on_data_sent)(turn_sock, sent_size);
+    if (turn_sock->cb.on_data_sent) {
+        (*turn_sock->cb.on_data_sent)(turn_sock, body_sent);
     }
 
     return PJ_TRUE;
@@ -1136,18 +1183,22 @@ static pj_bool_t on_data_sent_ssl_sock(pj_ssl_sock_t *ssl_sock,
 
 
 static pj_status_t send_pkt(pj_turn_session *sess,
-                            pj_bool_t internal,
+                            turn_send_type send_type,
                             const pj_uint8_t *pkt,
                             unsigned pkt_len,
                             const pj_sockaddr_t *dst_addr,
-                            unsigned dst_addr_len)
+                            unsigned dst_addr_len,
+                            unsigned *sent, unsigned body_len)
 {
-    pj_turn_sock *turn_sock = (pj_turn_sock*) 
+    pj_turn_sock *turn_sock = (pj_turn_sock*)
                               pj_turn_session_get_user_data(sess);
     pj_ssize_t len = pkt_len;
     pj_status_t status = PJ_SUCCESS;
-    pj_ioqueue_op_key_t *send_key = &turn_sock->send_key;
+    pj_ioqueue_op_key_t *send_key;
+    pj_activesock_t *data_sock = NULL;
 
+    if (sent)
+        *sent = 0;
     if (turn_sock == NULL || turn_sock->is_destroying) {
         /* We've been destroyed */
         // https://github.com/pjsip/pjproject/issues/1316
@@ -1155,39 +1206,42 @@ static pj_status_t send_pkt(pj_turn_session *sess,
         return PJ_EINVALIDOP;
     }
 
-    if (internal)
+    send_key = &turn_sock->send_key;
+    if (send_type == TURN_SEND_INTERNAL)
         send_key = &turn_sock->int_send_key;
-    turn_sock->pkt_len = pkt_len;
-
-    if (turn_sock->conn_type == PJ_TURN_TP_UDP) {
-        status = pj_activesock_sendto(turn_sock->active_sock,
-                                      send_key, pkt, &len, 0,
-                                      dst_addr, dst_addr_len);
-    } else if (turn_sock->alloc_param.peer_conn_type == PJ_TURN_TP_TCP) {
+    else if (send_type == TURN_SEND_CONTROL)
+        send_key = &turn_sock->control_send_key;
+    if (turn_sock->alloc_param.peer_conn_type == PJ_TURN_TP_TCP) {
         pj_turn_session_info info;
-        pj_turn_session_get_info(turn_sock->sess, &info);
-        if (pj_sockaddr_cmp(&info.server, dst_addr) == 0) {
-            /* Destination address is TURN server */
-            status = pj_activesock_send(turn_sock->active_sock,
-                                        send_key, pkt, &len, 0);
-        } else {
-            /* Destination address is peer, lookup data connection */
+        status = pj_turn_session_get_info(sess, &info);
+        if (status != PJ_SUCCESS)
+            return status;
+        if (pj_sockaddr_cmp(&info.server, dst_addr) != 0) {
             unsigned i;
-
-            status = PJ_ENOTFOUND;
             for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
                 tcp_data_conn_t *conn = &turn_sock->data_conn[i];
                 if (conn->state < DATACONN_STATE_CONN_BINDING)
                     continue;
                 if (pj_sockaddr_cmp(&conn->peer_addr, dst_addr) == 0) {
-                    status = pj_activesock_send(conn->asock,
-                                                &conn->send_key,
-                                                pkt, &len, 0);
+                    data_sock = conn->asock;
+                    send_key = send_type == TURN_SEND_APP_DATA ?
+                               &conn->send_key : send_type == TURN_SEND_CONTROL ?
+                               &conn->control_send_key : &conn->int_send_key;
                     break;
                 }
             }
+            if (!data_sock)
+                return PJ_ENOTFOUND;
         }
-    } else  if (turn_sock->conn_type == PJ_TURN_TP_TCP) {
+    }
+
+    if (data_sock) {
+        status = pj_activesock_send(data_sock, send_key, pkt, &len, 0);
+    } else if (turn_sock->conn_type == PJ_TURN_TP_UDP) {
+        status = pj_activesock_sendto(turn_sock->active_sock,
+                                      send_key, pkt, &len, 0,
+                                      dst_addr, dst_addr_len);
+    } else if (turn_sock->conn_type == PJ_TURN_TP_TCP) {
         status = pj_activesock_send(turn_sock->active_sock,
                                     send_key, pkt, &len, 0);
     }
@@ -1201,7 +1255,12 @@ static pj_status_t send_pkt(pj_turn_session *sess,
         PJ_ASSERT_RETURN(!"Invalid TURN conn_type", PJ_EINVAL);
     }
 
-    if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+    if (status == PJ_EPENDING && send_key == &turn_sock->send_key)
+        turn_sock->send_overhead = pkt_len - body_len;
+    if (status == PJ_SUCCESS && sent) {
+        unsigned overhead = pkt_len - body_len;
+        *sent = len > (pj_ssize_t)overhead ? (unsigned)len - overhead : 0;
+    } else if (status != PJ_SUCCESS && status != PJ_EPENDING) {
         show_err(turn_sock, "socket send()", status);
     }
 
@@ -1218,8 +1277,31 @@ static pj_status_t turn_on_send_pkt(pj_turn_session *sess,
                                     const pj_sockaddr_t *dst_addr,
                                     unsigned dst_addr_len)
 {
-    return send_pkt(sess, PJ_FALSE, pkt, pkt_len,
-                    dst_addr, dst_addr_len);
+    return send_pkt(sess, TURN_SEND_APP_DATA, pkt, pkt_len, dst_addr,
+                    dst_addr_len, NULL, pkt_len);
+}
+
+static pj_status_t turn_on_send_pkt2(pj_turn_session *sess,
+                                     const pj_uint8_t *pkt,
+                                     unsigned pkt_len,
+                                     const pj_sockaddr_t *dst_addr,
+                                     unsigned dst_addr_len,
+                                     unsigned *sent,
+                                     unsigned body_len)
+{
+    return send_pkt(sess, TURN_SEND_APP_DATA, pkt, pkt_len, dst_addr,
+                    dst_addr_len, sent, body_len);
+}
+
+static pj_status_t turn_on_send_control_pkt(pj_turn_session *sess,
+                                            const pj_uint8_t *pkt,
+                                            unsigned pkt_len,
+                                            const pj_sockaddr_t *dst_addr,
+                                            unsigned dst_addr_len,
+                                            unsigned *sent, unsigned body_len)
+{
+    return send_pkt(sess, TURN_SEND_CONTROL, pkt, pkt_len, dst_addr,
+                    dst_addr_len, sent, body_len);
 }
 
 static pj_status_t turn_on_stun_send_pkt(pj_turn_session *sess,
@@ -1228,8 +1310,8 @@ static pj_status_t turn_on_stun_send_pkt(pj_turn_session *sess,
                                          const pj_sockaddr_t *dst_addr,
                                          unsigned dst_addr_len)
 {
-    return send_pkt(sess, PJ_TRUE, pkt, pkt_len,
-                    dst_addr, dst_addr_len);
+    return send_pkt(sess, TURN_SEND_INTERNAL, pkt, pkt_len,
+                    dst_addr, dst_addr_len, NULL, pkt_len);
 }
 
 
@@ -1257,7 +1339,7 @@ static void turn_on_rx_data(pj_turn_session *sess,
                             const pj_sockaddr_t *peer_addr,
                             unsigned addr_len)
 {
-    pj_turn_sock *turn_sock = (pj_turn_sock*) 
+    pj_turn_sock *turn_sock = (pj_turn_sock*)
                            pj_turn_session_get_user_data(sess);
     if (turn_sock == NULL || turn_sock->is_shutting_down) {
         /* We've been destroyed, or are about to be. Note that we may still
@@ -1274,7 +1356,7 @@ static void turn_on_rx_data(pj_turn_session *sess,
     }
 
     if (turn_sock->cb.on_rx_data) {
-        (*turn_sock->cb.on_rx_data)(turn_sock, pkt, pkt_len, 
+        (*turn_sock->cb.on_rx_data)(turn_sock, pkt, pkt_len,
                                   peer_addr, addr_len);
     }
 }
@@ -1283,11 +1365,11 @@ static void turn_on_rx_data(pj_turn_session *sess,
 /*
  * Callback from TURN session when state has changed
  */
-static void turn_on_state(pj_turn_session *sess, 
+static void turn_on_state(pj_turn_session *sess,
                           pj_turn_state_t old_state,
                           pj_turn_state_t new_state)
 {
-    pj_turn_sock *turn_sock = (pj_turn_sock*) 
+    pj_turn_sock *turn_sock = (pj_turn_sock*)
                            pj_turn_session_get_user_data(sess);
     pj_status_t status = PJ_SUCCESS;
 
@@ -1305,9 +1387,7 @@ static void turn_on_state(pj_turn_session *sess,
 
     /* Make sure user hasn't destroyed us in the callback */
     if (turn_sock->sess && new_state == PJ_TURN_STATE_RESOLVED) {
-        pj_turn_session_info info;
-        pj_turn_session_get_info(turn_sock->sess, &info);
-        new_state = info.state;
+        new_state = pj_turn_session_get_state(turn_sock->sess);
     }
 
     if (turn_sock->sess && new_state == PJ_TURN_STATE_RESOLVED) {
@@ -1328,8 +1408,8 @@ static void turn_on_state(pj_turn_session *sess,
          * we're switching to alternate TURN server when either TCP
          * connection or ALLOCATE request failed.
          */
-        if ((turn_sock->conn_type != PJ_TURN_TP_TLS) && 
-            (turn_sock->active_sock)) 
+        if ((turn_sock->conn_type != PJ_TURN_TP_TLS) &&
+            (turn_sock->active_sock))
         {
             pj_activesock_close(turn_sock->active_sock);
             turn_sock->active_sock = NULL;
@@ -1359,7 +1439,7 @@ static void turn_on_state(pj_turn_session *sess,
             max_bind_retry = turn_sock->setting.port_range;
         }
         pj_sockaddr_init(turn_sock->af, &bound_addr, NULL, 0);
-        if (cfg_bind_addr->addr.sa_family == pj_AF_INET() || 
+        if (cfg_bind_addr->addr.sa_family == pj_AF_INET() ||
             cfg_bind_addr->addr.sa_family == pj_AF_INET6())
         {
             pj_sockaddr_cp(&bound_addr, cfg_bind_addr);
@@ -1389,7 +1469,7 @@ static void turn_on_state(pj_turn_session *sess,
                                     &turn_sock->setting.qos_params,
                                     (turn_sock->setting.qos_ignore_error?2:1),
                                     turn_sock->pool->obj_name, NULL);
-            if (status != PJ_SUCCESS && !turn_sock->setting.qos_ignore_error) 
+            if (status != PJ_SUCCESS && !turn_sock->setting.qos_ignore_error)
             {
                 pj_sock_close(sock);
                 turn_sock_destroy(turn_sock, status);
@@ -1449,7 +1529,7 @@ static void turn_on_state(pj_turn_session *sess,
                                           sock_type, &asock_cfg,
                                           turn_sock->cfg.ioqueue, &asock_cb,
                                           turn_sock,
-                                          &turn_sock->active_sock);                                                                                                                                                                                                                                                                             
+                                          &turn_sock->active_sock);
             if (status != PJ_SUCCESS)
                 pj_sock_close(sock);
         }
@@ -1608,8 +1688,8 @@ static void turn_on_state(pj_turn_session *sess,
         }
 
         PJ_LOG(5,(turn_sock->pool->obj_name,
-                  "Connecting to %s", 
-                  pj_sockaddr_print(&info.server, addrtxt, 
+                  "Connecting to %s",
+                  pj_sockaddr_print(&info.server, addrtxt,
                                     sizeof(addrtxt), 3)));
 
         /* Initiate non-blocking connect */
@@ -1619,12 +1699,12 @@ static void turn_on_state(pj_turn_session *sess,
 #if PJ_HAS_TCP
         else if (turn_sock->conn_type == PJ_TURN_TP_TCP) {
             status=pj_activesock_start_connect(
-                                        turn_sock->active_sock, 
+                                        turn_sock->active_sock,
                                         turn_sock->pool,
-                                        &info.server, 
+                                        &info.server,
                                         pj_sockaddr_get_len(&info.server));
-        } 
-#endif  
+        }
+#endif
 #if PJ_HAS_SSL_SOCK
         else if (turn_sock->conn_type == PJ_TURN_TP_TLS) {
             pj_ssl_start_connect_param connect_param;
@@ -1650,7 +1730,7 @@ static void turn_on_state(pj_turn_session *sess,
             return;
         }
 
-        /* Done for now. Subsequent work will be done in 
+        /* Done for now. Subsequent work will be done in
          * on_connect_complete() callback.
          */
     }
@@ -1701,8 +1781,12 @@ static pj_bool_t dataconn_on_data_read(pj_activesock_t *asock,
 
     if (size == 0 && status != PJ_SUCCESS) {
         /* Connection gone, release data connection */
-        dataconn_cleanup(conn);
-        --turn_sock->data_conn_cnt;
+        if (conn->state == DATACONN_STATE_CONN_BINDING) {
+            // TODO cancel request (and do not cleanup there)
+        } else if (conn->state == DATACONN_STATE_READY) {
+            dataconn_cleanup(conn);
+            --turn_sock->data_conn_cnt;
+        }
         pj_grp_lock_release(turn_sock->grp_lock);
         return PJ_FALSE;
     }
@@ -1826,6 +1910,8 @@ static pj_bool_t dataconn_on_data_sent(pj_activesock_t *asock,
                             pj_activesock_get_user_data(asock);
     pj_turn_sock *turn_sock = conn->turn_sock;
 
+    if (send_key != &conn->send_key)
+        return PJ_TRUE;
     return on_data_sent(turn_sock, send_key, sent);
 }
 
@@ -1837,6 +1923,14 @@ static pj_bool_t dataconn_on_connect_complete(pj_activesock_t *asock,
     pj_turn_sock *turn_sock = conn->turn_sock;
 
     pj_grp_lock_acquire(turn_sock->grp_lock);
+
+    if (!turn_sock->sess || pj_turn_sock_get_user_data(turn_sock) == NULL) {
+        // It's possible for a TURN socket to be destroyed by ice_close_remaining_tcp
+        // after the on_connect_complete event has been put into an ioqueue, but
+        // before the callback is actually called, so we need to check for this.
+        PJ_LOG(4,(turn_sock->obj_name, "Socket is being destroyed, can't be used to establish a data connection"));
+        status = PJ_ECANCELLED;
+    }
 
     if (status == PJ_SUCCESS) {
         status = pj_activesock_start_read(asock, turn_sock->pool,
@@ -1867,7 +1961,7 @@ static void turn_on_connection_attempt(pj_turn_session *sess,
                                        const pj_sockaddr_t *peer_addr,
                                        unsigned addr_len)
 {
-    pj_turn_sock *turn_sock = (pj_turn_sock*) 
+    pj_turn_sock *turn_sock = (pj_turn_sock*)
                               pj_turn_session_get_user_data(sess);
     pj_pool_t *pool;
     tcp_data_conn_t *new_conn;
@@ -1935,6 +2029,8 @@ static void turn_on_connection_attempt(pj_turn_session *sess,
     pj_sockaddr_cp(&new_conn->peer_addr, peer_addr);
     new_conn->peer_addr_len = addr_len;
     pj_ioqueue_op_key_init(&new_conn->send_key, sizeof(new_conn->send_key));
+    pj_ioqueue_op_key_init(&new_conn->control_send_key, sizeof(new_conn->control_send_key));
+    pj_ioqueue_op_key_init(&new_conn->int_send_key, sizeof(new_conn->int_send_key));
     new_conn->state = DATACONN_STATE_INITSOCK;
 
     /* Init socket */
@@ -2041,7 +2137,7 @@ on_return:
                   pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3));
 
         if (!new_conn->asock && sock != PJ_INVALID_SOCKET)
-            pj_sock_close(sock);    
+            pj_sock_close(sock);
 
         dataconn_cleanup(new_conn);
         --turn_sock->data_conn_cnt;
@@ -2061,11 +2157,13 @@ static void turn_on_connection_bind_status(pj_turn_session *sess,
                                            const pj_sockaddr_t *peer_addr,
                                            unsigned addr_len)
 {
-    pj_turn_sock *turn_sock = (pj_turn_sock*) 
+    pj_turn_sock *turn_sock = (pj_turn_sock*)
                               pj_turn_session_get_user_data(sess);
     tcp_data_conn_t *conn = NULL;
     unsigned i;
 
+    if (!turn_sock)
+        return;
     pj_grp_lock_acquire(turn_sock->grp_lock);
 
     for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
@@ -2105,7 +2203,7 @@ static void turn_on_connect_complete(pj_turn_session *sess,
                                      const pj_sockaddr_t *peer_addr,
                                      unsigned addr_len)
 {
-    pj_turn_sock *turn_sock = (pj_turn_sock*) 
+    pj_turn_sock *turn_sock = (pj_turn_sock*)
                               pj_turn_session_get_user_data(sess);
     pj_pool_t *pool;
     tcp_data_conn_t *new_conn;
@@ -2168,6 +2266,8 @@ static void turn_on_connect_complete(pj_turn_session *sess,
     pj_sockaddr_cp(&new_conn->peer_addr, peer_addr);
     new_conn->peer_addr_len = addr_len;
     pj_ioqueue_op_key_init(&new_conn->send_key, sizeof(new_conn->send_key));
+    pj_ioqueue_op_key_init(&new_conn->control_send_key, sizeof(new_conn->control_send_key));
+    pj_ioqueue_op_key_init(&new_conn->int_send_key, sizeof(new_conn->int_send_key));
     new_conn->state = DATACONN_STATE_INITSOCK;
 
     /* Init socket */
@@ -2274,7 +2374,7 @@ on_return:
                   pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3));
 
         if (!new_conn->asock && sock != PJ_INVALID_SOCKET)
-            pj_sock_close(sock);    
+            pj_sock_close(sock);
 
         dataconn_cleanup(new_conn);
         --turn_sock->data_conn_cnt;
@@ -2286,4 +2386,21 @@ on_return:
         }
     }
     pj_grp_lock_release(turn_sock->grp_lock);
+}
+
+pj_bool_t pj_turn_sock_has_dataconn(pj_turn_sock *turn_sock,
+				    const pj_sockaddr_t *peer)
+{
+    if (!turn_sock) return PJ_FALSE;
+
+    for (int i = 0; i < turn_sock->data_conn_cnt; ++i) {
+	tcp_data_conn_t* dataconn = &turn_sock->data_conn[i];
+	if (dataconn) {
+	    pj_sockaddr_t* conn_peer = &dataconn->peer_addr;
+	    if (pj_sockaddr_cmp(conn_peer, peer) == 0)
+		return PJ_TRUE;
+	}
+    }
+
+    return PJ_FALSE;
 }

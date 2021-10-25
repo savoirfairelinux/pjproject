@@ -129,6 +129,13 @@ PJ_DECL(pj_status_t) pj_enum_ip_interface2(const pj_enum_ip_option *opt,
                                            unsigned *count,
                                            pj_sockaddr ifs[]);
 
+#if defined(PJ_LINUX) && PJ_LINUX != 0
+/** Enumerate deprecated or tentative local IPv6 addresses. On input count
+ * is the capacity of addrs; on failure no entries are returned. */
+PJ_DECL(pj_status_t) pj_enum_deprecated_ipv6(unsigned *count,
+                                            pj_sockaddr addrs[]);
+#endif
+
 /**
  * Enumerate the IP routing table for this host.
  *

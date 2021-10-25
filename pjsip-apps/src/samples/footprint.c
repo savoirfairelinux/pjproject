@@ -204,7 +204,8 @@ int dummy_function()
 #endif
 
 #ifdef HAS_PJNATH_STUN
-    pj_stun_session_create(NULL, NULL, NULL, PJ_FALSE, NULL);
+    pj_stun_session_create(NULL, NULL, NULL, PJ_FALSE, NULL, NULL,
+                           PJ_STUN_TP_UDP);
     pj_stun_session_destroy(NULL);
     pj_stun_session_set_credential(NULL, NULL);
     pj_stun_session_create_req(NULL, 0, NULL, NULL);

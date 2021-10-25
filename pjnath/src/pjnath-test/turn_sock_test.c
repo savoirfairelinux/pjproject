@@ -28,6 +28,7 @@ struct test_result
 {
     unsigned    state_called;
     unsigned    rx_data_cnt;
+    unsigned    data_sent_cnt;
     pj_status_t last_status;
     unsigned    conn_status_cnt;
     pj_status_t last_conn_status;
@@ -67,11 +68,36 @@ struct test_session_cfg
     } srv;
 };
 
+struct legacy_turn_test
+{
+    pj_turn_session       *sess;
+    pj_activesock_t       *sock;
+    pj_ioqueue_op_key_t    send_key;
+    pj_turn_state_t        state;
+    unsigned               send_count;
+};
+
+static pj_status_t legacy_turn_send_pkt(pj_turn_session *sess,
+                                        const pj_uint8_t *pkt,
+                                        unsigned pkt_len,
+                                        const pj_sockaddr_t *dst_addr,
+                                        unsigned addr_len);
+static pj_bool_t legacy_turn_on_rx(pj_activesock_t *asock,
+                                   void *data,
+                                   pj_size_t size,
+                                   const pj_sockaddr_t *src_addr,
+                                   int addr_len,
+                                   pj_status_t status);
+static void legacy_turn_on_state(pj_turn_session *sess,
+                                 pj_turn_state_t old_state,
+                                 pj_turn_state_t new_state);
+
 static void turn_on_rx_data(pj_turn_sock *turn_sock,
                             void *pkt,
                             unsigned pkt_len,
                             const pj_sockaddr_t *peer_addr,
                             unsigned addr_len);
+static pj_bool_t turn_on_data_sent(pj_turn_sock *turn_sock, pj_ssize_t sent);
 static void turn_on_state(pj_turn_sock *turn_sock, 
                           pj_turn_state_t old_state,
                           pj_turn_state_t new_state);
@@ -80,6 +106,51 @@ static void turn_on_connection_status(pj_turn_sock *turn_sock,
                                       pj_uint32_t conn_id,
                                       const pj_sockaddr_t *peer_addr,
                                       unsigned addr_len);
+
+static pj_status_t legacy_turn_send_pkt(pj_turn_session *sess,
+                                        const pj_uint8_t *pkt,
+                                        unsigned pkt_len,
+                                        const pj_sockaddr_t *dst_addr,
+                                        unsigned addr_len)
+{
+    struct legacy_turn_test *test =
+        (struct legacy_turn_test *)pj_turn_session_get_user_data(sess);
+    pj_ssize_t size = pkt_len;
+
+    ++test->send_count;
+    return pj_activesock_sendto(test->sock, &test->send_key, pkt, &size, 0,
+                                dst_addr, addr_len);
+}
+
+static pj_bool_t legacy_turn_on_rx(pj_activesock_t *asock,
+                                   void *data,
+                                   pj_size_t size,
+                                   const pj_sockaddr_t *src_addr,
+                                   int addr_len,
+                                   pj_status_t status)
+{
+    struct legacy_turn_test *test =
+        (struct legacy_turn_test *)pj_activesock_get_user_data(asock);
+    pj_size_t parsed = size;
+
+    PJ_UNUSED_ARG(src_addr);
+    PJ_UNUSED_ARG(addr_len);
+
+    if (status == PJ_SUCCESS && test->sess)
+        pj_turn_session_on_rx_pkt(test->sess, data, size, &parsed);
+    return PJ_TRUE;
+}
+
+static void legacy_turn_on_state(pj_turn_session *sess,
+                                 pj_turn_state_t old_state,
+                                 pj_turn_state_t new_state)
+{
+    struct legacy_turn_test *test =
+        (struct legacy_turn_test *)pj_turn_session_get_user_data(sess);
+
+    PJ_UNUSED_ARG(old_state);
+    test->state = new_state;
+}
 
 static void destroy_session(struct test_session *sess)
 {
@@ -138,6 +209,7 @@ static int create_test_session(pj_stun_config  *stun_cfg,
 
     pj_bzero(&turn_sock_cb, sizeof(turn_sock_cb));
     turn_sock_cb.on_rx_data = &turn_on_rx_data;
+    turn_sock_cb.on_data_sent = &turn_on_data_sent;
     turn_sock_cb.on_state = &turn_on_state;
     turn_sock_cb.on_connection_status = &turn_on_connection_status;
 
@@ -256,6 +328,18 @@ static void turn_on_rx_data(pj_turn_sock *turn_sock,
         sess->destroy_called = PJ_TRUE;
         pj_turn_sock_destroy(turn_sock);
     }
+}
+
+static pj_bool_t turn_on_data_sent(pj_turn_sock *turn_sock, pj_ssize_t sent)
+{
+    struct test_session *sess;
+
+    sess = (struct test_session *)pj_turn_sock_get_user_data(turn_sock);
+    if (sess == NULL || sent <= 0)
+        return PJ_TRUE;
+
+    ++sess->result.data_sent_cnt;
+    return PJ_TRUE;
 }
 
 
@@ -485,6 +569,318 @@ static int state_progression_test(pj_stun_config  *stun_cfg,
     if (use_ipv6)
         rc = state_progression_test(stun_cfg, 0, tp_type);
 
+    return rc;
+}
+
+static pj_status_t create_peer_socket(pj_sock_t *fd, pj_sockaddr *addr)
+{
+    pj_str_t loopback = pj_str((char *)"127.0.0.1");
+    int len = sizeof(*addr);
+    pj_status_t rc = pj_sockaddr_init(pj_AF_INET(), addr, &loopback, 0);
+    if (rc == PJ_SUCCESS)
+        rc = pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, fd);
+    if (rc == PJ_SUCCESS)
+        rc = pj_sock_bind(*fd, addr, pj_sockaddr_get_len(addr));
+    if (rc == PJ_SUCCESS)
+        rc = pj_sock_getsockname(*fd, addr, &len);
+    return rc;
+}
+
+static pj_bool_t peer_received(pj_stun_config *cfg, pj_sock_t fd,
+                               const char *expected)
+{
+    unsigned i;
+    for (i=0; i<200; ++i) {
+        pj_fd_set_t fds;
+        pj_time_val zero = {0, 0};
+        char data[64];
+        pj_ssize_t n = sizeof(data);
+        poll_events(cfg, 10, PJ_FALSE);
+        PJ_FD_ZERO(&fds);
+        PJ_FD_SET(fd, &fds);
+        if (pj_sock_select((int)fd + 1, &fds, NULL, NULL, &zero) == 1) {
+            return pj_sock_recv(fd, data, &n, 0) == PJ_SUCCESS &&
+                   n == (pj_ssize_t)pj_ansi_strlen(expected) &&
+                   pj_memcmp(data, expected, n) == 0;
+        }
+    }
+    return PJ_FALSE;
+}
+
+static int payload_send_test(pj_stun_config *stun_cfg,
+                             pj_turn_tp_type tp_type)
+{
+    struct test_session_cfg test_cfg =
+    {
+        { PJ_FALSE, 0xFFFF },
+        { 0xFFFFFFFF, PJ_TRUE, PJ_TRUE }
+    };
+    struct test_session *sess = NULL;
+    pj_turn_session_info info;
+    pj_sockaddr peer_addr;
+    pj_sock_t peer = PJ_INVALID_SOCKET;
+    const char payload[] = "TURN payload";
+    const char control[] = "TURN control";
+    pj_time_val deadline;
+    pj_status_t status;
+    int rc;
+
+    set_server_flag(&test_cfg, PJ_FALSE, tp_type);
+    rc = create_test_session(stun_cfg, &test_cfg, &sess);
+    if (rc != 0)
+        return rc;
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += 30;
+    do {
+        pj_time_val now;
+
+        poll_events(stun_cfg, 10, PJ_FALSE);
+        status = pj_turn_sock_get_info(sess->turn_sock, &info);
+        if (status != PJ_SUCCESS) {
+            rc = -501;
+            goto on_return;
+        }
+        pj_gettimeofday(&now);
+        if (now.sec > deadline.sec)
+            break;
+    } while (info.state != PJ_TURN_STATE_READY);
+
+    if (info.state != PJ_TURN_STATE_READY) {
+        rc = -502;
+        goto on_return;
+    }
+
+    if (create_peer_socket(&peer, &peer_addr) != PJ_SUCCESS ||
+        pj_turn_sock_set_perm(sess->turn_sock, 1, &peer_addr, 0) != PJ_SUCCESS)
+    {
+        rc = -503;
+        goto on_return;
+    }
+    poll_events(stun_cfg, 100, PJ_FALSE);
+    status = pj_turn_sock_sendto(sess->turn_sock,
+                                 (const pj_uint8_t *)payload,
+                                 (unsigned)(sizeof(payload) - 1),
+                                 &peer_addr,
+                                 pj_sockaddr_get_len(&peer_addr));
+    if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+        rc = -503;
+        goto on_return;
+    }
+
+    if (!peer_received(stun_cfg, peer, payload)) {
+        rc = -507;
+        goto on_return;
+    }
+
+    if (status == PJ_EPENDING) {
+        pj_gettimeofday(&deadline);
+        deadline.sec += 10;
+        while (sess->result.data_sent_cnt == 0) {
+            pj_time_val now;
+
+            poll_events(stun_cfg, 10, PJ_FALSE);
+            pj_gettimeofday(&now);
+            if (now.sec > deadline.sec)
+                break;
+        }
+        if (sess->result.data_sent_cnt == 0) {
+            rc = -504;
+            goto on_return;
+        }
+    }
+
+    {
+        unsigned app_sent = sess->result.data_sent_cnt;
+
+        status = pj_turn_sock_sendto3(sess->turn_sock,
+                                      (const pj_uint8_t *)control,
+                                      (unsigned)(sizeof(control) - 1),
+                                      &peer_addr,
+                                      pj_sockaddr_get_len(&peer_addr),
+                                      NULL, PJ_FALSE);
+        if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+            rc = -505;
+            goto on_return;
+        }
+        if (!peer_received(stun_cfg, peer, control) ||
+            sess->result.data_sent_cnt != app_sent) {
+            rc = -506;
+            goto on_return;
+        }
+    }
+
+on_return:
+    if (peer != PJ_INVALID_SOCKET)
+        pj_sock_close(peer);
+    if (sess && sess->turn_sock) {
+        pj_turn_sock_destroy(sess->turn_sock);
+        poll_events(stun_cfg, 2000, PJ_FALSE);
+        sess->turn_sock = NULL;
+    }
+    if (sess)
+        destroy_session(sess);
+    return rc;
+}
+
+static int legacy_callback_test(pj_stun_config *stun_cfg)
+{
+    struct legacy_turn_test test;
+    pj_pool_t *pool = NULL;
+    test_server *server = NULL;
+    pj_activesock_cb sock_cb;
+    pj_turn_session_cb turn_cb;
+    pj_stun_auth_cred cred;
+    pj_turn_alloc_param alloc_param;
+    pj_sockaddr bind_addr;
+    pj_sockaddr peer_addr;
+    pj_sock_t peer = PJ_INVALID_SOCKET;
+    pj_str_t host = pj_str((char *)"127.0.0.1");
+    const char payload[] = "legacy TURN payload";
+    struct test_session_cfg cfg =
+    {
+        { PJ_FALSE, 0xFFFF },
+        { 0xFFFFFFFF, PJ_TRUE, PJ_TRUE }
+    };
+    pj_time_val deadline;
+    pj_status_t status;
+    unsigned before;
+    int rc = 0;
+
+    pj_bzero(&test, sizeof(test));
+    set_server_flag(&cfg, PJ_FALSE, PJ_TURN_TP_UDP);
+    status = create_test_server(stun_cfg, cfg.srv.flags, SRV_DOMAIN, &server);
+    if (status != PJ_SUCCESS)
+        return -601;
+    server->turn_respond_allocate = PJ_TRUE;
+    server->turn_respond_refresh = PJ_TRUE;
+
+    pool = pj_pool_create(stun_cfg->pf, "legacy-turn", 512, 512, NULL);
+    if (pool == NULL) {
+        rc = -602;
+        goto on_return;
+    }
+
+    pj_bzero(&sock_cb, sizeof(sock_cb));
+    sock_cb.on_data_recvfrom = &legacy_turn_on_rx;
+    pj_sockaddr_init(pj_AF_INET(), &bind_addr, NULL, 0);
+    status = pj_activesock_create_udp(pool, &bind_addr, NULL,
+                                      stun_cfg->ioqueue, &sock_cb, &test,
+                                      &test.sock, &bind_addr);
+    if (status != PJ_SUCCESS) {
+        rc = -603;
+        goto on_return;
+    }
+    status = pj_activesock_start_recvfrom(test.sock, pool, 1500, 0);
+    if (status != PJ_SUCCESS) {
+        rc = -604;
+        goto on_return;
+    }
+    pj_ioqueue_op_key_init(&test.send_key, sizeof(test.send_key));
+
+    pj_bzero(&turn_cb, sizeof(turn_cb));
+    turn_cb.on_send_pkt = &legacy_turn_send_pkt;
+    turn_cb.on_state = &legacy_turn_on_state;
+    status = pj_turn_session_create(stun_cfg, "legacy-turn", pj_AF_INET(),
+                                    PJ_TURN_TP_UDP, NULL, &turn_cb, 0,
+                                    &test, &test.sess);
+    if (status != PJ_SUCCESS) {
+        rc = -605;
+        goto on_return;
+    }
+
+    pj_bzero(&cred, sizeof(cred));
+    cred.type = PJ_STUN_AUTH_CRED_STATIC;
+    cred.data.static_cred.realm = pj_str(SRV_DOMAIN);
+    cred.data.static_cred.username = pj_str(TURN_USERNAME);
+    cred.data.static_cred.data_type = PJ_STUN_PASSWD_PLAIN;
+    cred.data.static_cred.data = pj_str(TURN_PASSWD);
+    status = pj_turn_session_set_credential(test.sess, &cred);
+    if (status != PJ_SUCCESS) {
+        rc = -606;
+        goto on_return;
+    }
+
+    status = pj_turn_session_set_server(test.sess, &host,
+                                        server->turn_server_port, NULL);
+    if (status != PJ_SUCCESS) {
+        rc = -607;
+        goto on_return;
+    }
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += 10;
+    while (test.state != PJ_TURN_STATE_RESOLVED) {
+        pj_time_val now;
+
+        poll_events(stun_cfg, 10, PJ_FALSE);
+        pj_gettimeofday(&now);
+        if (now.sec > deadline.sec) {
+            rc = -608;
+            goto on_return;
+        }
+    }
+
+    pj_turn_alloc_param_default(&alloc_param);
+    status = pj_turn_session_alloc(test.sess, &alloc_param);
+    if (status != PJ_SUCCESS) {
+        rc = -609;
+        goto on_return;
+    }
+
+    pj_gettimeofday(&deadline);
+    deadline.sec += 30;
+    while (test.state != PJ_TURN_STATE_READY) {
+        pj_time_val now;
+
+        poll_events(stun_cfg, 10, PJ_FALSE);
+        pj_gettimeofday(&now);
+        if (now.sec > deadline.sec) {
+            rc = -610;
+            goto on_return;
+        }
+    }
+
+    if (create_peer_socket(&peer, &peer_addr) != PJ_SUCCESS ||
+        pj_turn_session_set_perm(test.sess, 1, &peer_addr, 0) != PJ_SUCCESS)
+    {
+        rc = -611;
+        goto on_return;
+    }
+    poll_events(stun_cfg, 100, PJ_FALSE);
+    before = test.send_count;
+    status = pj_turn_session_sendto(test.sess,
+                                    (const pj_uint8_t *)payload,
+                                    (unsigned)(sizeof(payload) - 1),
+                                    &peer_addr,
+                                    pj_sockaddr_get_len(&peer_addr));
+    if ((status != PJ_SUCCESS && status != PJ_EPENDING) ||
+        test.send_count != before + 1 ||
+        !peer_received(stun_cfg, peer, payload))
+    {
+        PJ_LOG(1,(THIS_FILE, "legacy TURN send status=%d sends=%u->%u",
+                  status, before, test.send_count));
+        rc = -611;
+    }
+
+on_return:
+    if (peer != PJ_INVALID_SOCKET)
+        pj_sock_close(peer);
+    if (test.sess) {
+        pj_turn_session *sess = test.sess;
+        test.sess = NULL;
+        pj_turn_session_destroy(sess, PJ_SUCCESS);
+        poll_events(stun_cfg, 1000, PJ_FALSE);
+    }
+    if (test.sock) {
+        pj_activesock_close(test.sock);
+        poll_events(stun_cfg, 100, PJ_FALSE);
+    }
+    if (server)
+        destroy_test_server(server);
+    if (pool)
+        pj_pool_release(pool);
+    poll_events(stun_cfg, 100, PJ_FALSE);
     return rc;
 }
 
@@ -1166,6 +1562,16 @@ int turn_sock_test(void *p)
     rc = state_progression_test(&app_sess.stun_cfg, USE_IPV6, tp_type);
     if (rc != 0) 
         goto on_return;
+
+    rc = payload_send_test(&app_sess.stun_cfg, tp_type);
+    if (rc != 0)
+        goto on_return;
+
+    if (n == 0) {
+        rc = legacy_callback_test(&app_sess.stun_cfg);
+        if (rc != 0)
+            goto on_return;
+    }
 
 #if USE_TLS && (PJ_SSL_SOCK_IMP != PJ_SSL_SOCK_IMP_SCHANNEL)
     if (tp_type == PJ_TURN_TP_TLS) {
