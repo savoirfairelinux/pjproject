@@ -1082,6 +1082,7 @@ parse_headers:
             /* Init hname just in case parsing fails.
              * Ref: PROTOS #2412
              */
+            hname.ptr = NULL;
             hname.slen = 0;
             hname_save.ptr = NULL;
             hname_save.slen = 0;
