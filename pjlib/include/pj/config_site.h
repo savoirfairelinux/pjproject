@@ -20,6 +20,7 @@
 #define PJ_ICE_MAX_STUN                         6
 #define PJ_ICE_MAX_TURN                         4
 #define PJ_ICE_COMP_BITS                        5
+#define PJ_ICE_DIRECT_NOMINATION_DELAY          50
 #define PJ_ICE_MAX_CHECKS                       1024
 /* Set permanent permissions on the TURN
    server for all peer candidates */
