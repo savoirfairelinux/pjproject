@@ -2185,6 +2185,59 @@ on_return:
 }
 
 #if PJ_HAS_TCP
+int ice_tcp_frame_test(void)
+{
+    pj_pool_t *pool;
+    ice_tcp_reader a, b;
+    pj_uint8_t chunk1[] = {0};
+    pj_uint8_t chunk2[] = {0, 3, 'o'};
+    pj_uint8_t chunk3[] = {2, 'a', 'b', 0, 0, 0, 1, 'c'};
+    pj_uint8_t chunk4[] = {'n', 'e'};
+    pj_uint8_t *in, *frame;
+    pj_size_t left;
+    unsigned len;
+    int rc = 0;
+
+    pool = pj_pool_create(mem, "tcp-frames", 512, 512, NULL);
+    if (!pool)
+        return -10;
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+    in = chunk1;
+    left = sizeof(chunk1);
+    if (ice_tcp_read_frame(&a, pool, &in, &left, &frame, &len)
+        != PJ_EPENDING || left)
+    {
+        rc = -11; goto done;
+    }
+    in = chunk2;
+    left = sizeof(chunk2);
+    if (ice_tcp_read_frame(&b, pool, &in, &left, &frame, &len)
+        != PJ_EPENDING || left)
+    {
+        rc = -12; goto done;
+    }
+    in = chunk3;
+    left = sizeof(chunk3);
+    if (ice_tcp_read_frame(&a, pool, &in, &left, &frame, &len) ||
+        len != 2 || pj_memcmp(frame, "ab", 2) ||
+        ice_tcp_read_frame(&a, pool, &in, &left, &frame, &len) ||
+        len != 1 || *frame != 'c' || left)
+    {
+        rc = -13; goto done;
+    }
+    in = chunk4;
+    left = sizeof(chunk4);
+    if (ice_tcp_read_frame(&b, pool, &in, &left, &frame, &len) ||
+        len != 3 || pj_memcmp(frame, "one", 3) || left)
+    {
+        rc = -14;
+    }
+done:
+    pj_pool_release(pool);
+    return rc;
+}
+
 static pj_status_t tcp_pending(pj_ice_sess *ice, unsigned id)
 {
     PJ_UNUSED_ARG(ice);
