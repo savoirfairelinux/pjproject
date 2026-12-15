@@ -76,6 +76,8 @@ int ice_tcp_connect_test(void);
 int ice_tcp_frame_test(void);
 int ice_tcp_deadline_test(void);
 int ice_tcp_mapping_test(void);
+int ice_tcp_failed_trigger_test(void);
+int ice_tcp_retry_test(void);
 int ice_valid_list_full_test(void);
 int ice_shared_tp_nom_test(void);
 int ice_rx_data_stop_test(void);
@@ -90,7 +92,7 @@ extern pj_pool_factory *mem;
 
 int ice_one_conc_test(pj_stun_config *stun_cfg, int err_quit);
 
-#define UT_MAX_TESTS    80
+#define UT_MAX_TESTS    88
 #include "../../../pjlib/src/pjlib-test/test_util.h"
 
 struct test_app_t
