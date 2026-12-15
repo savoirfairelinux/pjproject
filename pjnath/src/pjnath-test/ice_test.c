@@ -2504,7 +2504,8 @@ int ice_tcp_connect_test(void)
         pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
         pj_thread_sleep(5);
     }
-    if (first->state != PJ_ICE_SESS_CHECK_STATE_PENDING ||
+    if (!first->tdata || !second->tdata ||
+        first->state != PJ_ICE_SESS_CHECK_STATE_PENDING ||
         second->state != PJ_ICE_SESS_CHECK_STATE_PENDING)
     {
         rc = -14; goto done;
@@ -2555,6 +2556,109 @@ int ice_tcp_connect_test(void)
 done:
     if (a.ice) pj_ice_sess_destroy(a.ice);
     destroy_stun_config(&app);
+    return rc;
+}
+
+/* Three unresponsive destinations should cost one connect interval,
+ * not one interval per destination. No network or remote timer is involved.
+ */
+static pj_status_t tcp_slow_open(pj_ice_sess *ice, unsigned id)
+{
+    PJ_UNUSED_ARG(ice);
+    PJ_UNUSED_ARG(id);
+    pj_thread_sleep(1500);
+    return PJ_EPENDING;
+}
+
+static int tcp_deadline_run(pj_bool_t slow)
+{
+    app_sess_t app;
+    struct wvp_test t;
+    struct wvp_sess a;
+    pj_ice_sess_cand remote[3];
+    pj_str_t ufrag = pj_str((char*)"remote");
+    pj_time_val start, elapsed;
+    unsigned i, count = slow ? 1 : PJ_ARRAY_SIZE(remote);
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -10;
+    pj_bzero(&t, sizeof(t));
+    pj_bzero(&a, sizeof(a));
+    pj_list_init(&t.txq);
+    t.pool = app.pool;
+    t.stun_cfg = &app.stun_cfg;
+    t.caller = &a;
+    a.transport = PJ_CAND_TCP_ACTIVE;
+    if (wvp_create_sess(&t, &a, "deadlines", PJ_ICE_SESS_ROLE_CONTROLLING,
+                        9, 150))
+    {
+        rc = -11; goto done;
+    }
+    a.ice->opt.aggressive = PJ_FALSE;
+    a.ice->cb.wait_tcp_connection = slow ? &tcp_slow_open : &tcp_pending;
+    for (i=0; i<count; ++i) {
+        pj_sockaddr addr = a.addr;
+        pj_sockaddr_set_port(&addr, (pj_uint16_t)(34560 + i));
+        wvp_init_rcand(&remote[i], &addr);
+        remote[i].transport = PJ_CAND_TCP_PASSIVE;
+    }
+    if (pj_ice_sess_create_check_list(a.ice, &ufrag, &a.pass,
+                                       count, remote) ||
+        a.ice->clist.count != count ||
+        pj_gettickcount(&start) || pj_ice_sess_start_check(a.ice))
+    {
+        rc = -12; goto done;
+    }
+    if (slow) {
+        pj_time_val due;
+
+        pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+        pj_timer_heap_cancel_if_active(t.stun_cfg->timer_heap,
+                                       &a.ice->clist.timer, PJ_FALSE);
+        start.msec += PJ_ICE_TCP_CONNECTION_TIMEOUT + 750;
+        pj_time_val_normalize(&start);
+        if (!pj_timer_entry_running(&a.ice->timer_connect) ||
+            pj_timer_heap_earliest_time(t.stun_cfg->timer_heap, &due) ||
+            PJ_TIME_VAL_GT(due, start))
+        {
+            rc = -16;
+        }
+        goto done;
+    }
+    do {
+        wvp_poll(&t, 10);
+        if (pj_gettickcount(&elapsed)) {
+            rc = -13; goto done;
+        }
+        PJ_TIME_VAL_SUB(elapsed, start);
+    } while (!a.completed && PJ_TIME_VAL_MSEC(elapsed) <
+                             PJ_ICE_TCP_CONNECTION_TIMEOUT + 5000);
+
+    if (!a.completed || a.status != PJNATH_EICEFAILED || t.shim_err ||
+        PJ_TIME_VAL_MSEC(elapsed) < PJ_ICE_TCP_CONNECTION_TIMEOUT)
+    {
+        rc = -14; goto done;
+    }
+    for (i=0; i<a.ice->clist.count; ++i) {
+        const pj_ice_sess_check *c = &a.ice->clist.checks[i];
+        if (c->state != PJ_ICE_SESS_CHECK_STATE_FAILED || c->tdata ||
+            c->err_code != PJ_ETIMEDOUT)
+        {
+            rc = -15; goto done;
+        }
+    }
+done:
+    if (a.ice) pj_ice_sess_destroy(a.ice);
+    destroy_stun_config(&app);
+    return rc;
+}
+
+int ice_tcp_deadline_test(void)
+{
+    int rc = tcp_deadline_run(PJ_FALSE);
+    if (!rc && PJ_ICE_TCP_CONNECTION_TIMEOUT > 1500)
+        rc = tcp_deadline_run(PJ_TRUE);
     return rc;
 }
 #endif
