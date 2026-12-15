@@ -223,6 +223,7 @@ static pj_bool_t on_stun_sock_accept(pj_activesock_t *asock,
 
 static pj_bool_t on_connect_complete(pj_activesock_t *asock,
 				     pj_status_t status);
+static void close_outgoing(outgoing_sock *os);
 
 /* Notify application that session has failed */
 static pj_bool_t sess_fail(pj_stun_sock *stun_sock,
@@ -664,6 +665,7 @@ process_app_data:
                                                sock_addr_len);
 #if PJ_HAS_TCP
             stun_sock->route = saved;
+            result = result && pj_activesock_get_user_data(asock) != NULL;
 #endif
         }
 
@@ -702,6 +704,7 @@ static pj_bool_t on_data_read(pj_activesock_t *asock,
                 continue;
             os->connected = PJ_FALSE;
             if (os->path) {
+                close_outgoing(os);
                 os->path->notify(stun_sock, status, &os->addr,
                                  os->path->tsx_id, PJ_TRUE);
             } else if (cb && cb->on_peer_reset_connection &&
@@ -1224,11 +1227,25 @@ static pj_status_t stun_sock_sendto( pj_stun_sock *stun_sock,
     } else if (!call_cb && stun_sock->route.sock &&
                pj_sockaddr_cmp(stun_sock->route.peer, dst_addr) == 0)
     {
+        pj_activesock_t *asock = stun_sock->route.sock;
+
         /* A STUN response or first check must go over the socket which
          * triggered it, even with another path to the same destination.
          */
-        status = pj_activesock_send(stun_sock->route.sock, send_key,
-                                    pkt, &size, flag);
+        status = pj_activesock_send(asock, send_key, pkt, &size, flag);
+        if (status != PJ_SUCCESS && status != PJ_EPENDING &&
+            status != PJ_EBUSY)
+        {
+            int i;
+
+            for (i=0; i<=stun_sock->outgoing_nb; ++i) {
+                outgoing_sock *os = &stun_sock->outgoing_socks[i];
+                if (os->sock == asock && os->path) {
+                    close_outgoing(os);
+                    break;
+                }
+            }
+        }
 #endif
     } else {
 #if PJ_HAS_TCP
@@ -1489,7 +1506,7 @@ static void notify_path(pj_stun_sock *sock, pj_activesock_t *asock,
 }
 
 pj_status_t ice_tcp_connect(pj_stun_sock *sock, const ice_tcp_path *path,
-                            const pj_sockaddr *peer, pj_bool_t retry)
+                            const pj_sockaddr *peer)
 {
     pj_status_t status = PJ_EINVALIDOP;
     int i, slot = -1;
@@ -1498,7 +1515,7 @@ pj_status_t ice_tcp_connect(pj_stun_sock *sock, const ice_tcp_path *path,
     pj_grp_lock_acquire(sock->grp_lock);
     if (sock->is_destroying)
         goto done;
-    for (i=0; !retry && i<=sock->incoming_nb; ++i) {
+    for (i=0; i<=sock->incoming_nb; ++i) {
         incoming_sock *in = &sock->incoming_socks[i];
         pj_sockaddr local;
         int len = sizeof(local);
@@ -1518,17 +1535,12 @@ pj_status_t ice_tcp_connect(pj_stun_sock *sock, const ice_tcp_path *path,
                 slot = i;
             continue;
         }
-        if (!matches_path(os, &path->base, peer))
+        if (!os->connected || !matches_path(os, &path->base, peer))
             continue;
-        if (os->connected && !retry) {
-            *os->path = *path;
-            notify_path(sock, os->sock, os->path, &os->addr, PJ_SUCCESS);
-            status = PJ_SUCCESS;
-            goto done;
-        }
-        close_outgoing(os);
-        slot = i;
-        break;
+        *os->path = *path;
+        notify_path(sock, os->sock, os->path, &os->addr, PJ_SUCCESS);
+        status = PJ_SUCCESS;
+        goto done;
     }
     if (slot < 0) {
         if (sock->outgoing_nb + 1 >= (int)PJ_ARRAY_SIZE(sock->outgoing_socks)) {
@@ -1548,7 +1560,8 @@ done:
 }
 
 pj_status_t ice_tcp_close(pj_stun_sock *sock, const pj_sockaddr *base,
-                          const pj_sockaddr *peer, pj_bool_t keep)
+                          const pj_sockaddr *peer, const pj_uint8_t *tsx_id,
+                          pj_bool_t keep)
 {
     int i;
     pj_status_t status = keep ? PJ_SUCCESS : PJ_ENOTFOUND;
@@ -1558,6 +1571,11 @@ pj_status_t ice_tcp_close(pj_stun_sock *sock, const pj_sockaddr *base,
         sock->no_new_socket = PJ_TRUE;
     for (i=0; i<=sock->outgoing_nb; ++i) {
         outgoing_sock *os = &sock->outgoing_socks[i];
+        if (tsx_id && (os->connected || !os->path ||
+            pj_memcmp(os->path->tsx_id, tsx_id, sizeof(os->path->tsx_id))))
+        {
+            continue;
+        }
         if (os->sock && matches_path(os, base, peer) != keep) {
             close_outgoing(os);
             status = PJ_SUCCESS;
@@ -1581,13 +1599,13 @@ pj_status_t ice_tcp_close(pj_stun_sock *sock, const pj_sockaddr *base,
 PJ_DEF(pj_status_t) pj_stun_sock_close(pj_stun_sock *sock,
                                        const pj_sockaddr_t *peer)
 {
-    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, PJ_FALSE);
+    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, NULL, PJ_FALSE);
 }
 
 PJ_DEF(pj_status_t) pj_stun_sock_close_all_except(pj_stun_sock *sock,
                                                  const pj_sockaddr_t *peer)
 {
-    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, PJ_TRUE);
+    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, NULL, PJ_TRUE);
 }
 
 static pj_bool_t on_connect_complete(pj_activesock_t *asock, pj_status_t status)
@@ -1606,6 +1624,26 @@ static pj_bool_t on_connect_complete(pj_activesock_t *asock, pj_status_t status)
         os = &sock->outgoing_socks[i];
         if (os->sock != asock)
             continue;
+        if (status == PJ_SUCCESS && os->path) {
+            int j;
+
+            /* Keep pending attempts independent, but use one stream once
+             * either attempt has connected.
+             */
+            for (j=0; j<=sock->outgoing_nb; ++j) {
+                outgoing_sock *other = &sock->outgoing_socks[j];
+
+                if (other != os && other->connected &&
+                    matches_path(other, &os->path->base, &os->addr))
+                {
+                    *other->path = *os->path;
+                    close_outgoing(os);
+                    notify_path(sock, other->sock, other->path, &other->addr,
+                                PJ_SUCCESS);
+                    goto done;
+                }
+            }
+        }
         if (status == PJ_SUCCESS) {
             status = pj_activesock_start_read(asock, sock->pool,
                                               sock->cfg.max_pkt_size, 0);
