@@ -255,6 +255,7 @@ static int test_inner(int argc, char *argv[])
 #if PJ_HAS_TCP
     UT_ADD_TEST(&test_app.ut_app, ice_passive_tcp_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_tcp_connect_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, ice_tcp_frame_test, 0);
 #endif
     UT_ADD_TEST(&test_app.ut_app, ice_valid_list_full_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_shared_tp_nom_test, 0);

@@ -17,6 +17,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 #include <pjnath/turn_sock.h>
+#include "ice_tcp.h"
 #include <pjnath/errno.h>
 #include <pj/activesock.h>
 #include <pj/ssl_sock.h>
@@ -66,6 +67,7 @@ typedef struct tcp_data_conn_t
 
     pj_turn_sock        *turn_sock;     /* TURN socket parent.          */
     unsigned             gen;           /* Bumped by dataconn_cleanup() */
+    ice_tcp_reader       reader;
 } tcp_data_conn_t;
 
 
@@ -110,6 +112,7 @@ struct pj_turn_sock
 
     /* Data connection, when peer_conn_type==PJ_TURN_TP_TCP (RFC 6062) */
     unsigned             data_conn_cnt;
+    pj_bool_t            ice_framing;
     tcp_data_conn_t      data_conn[PJ_TURN_MAX_TCP_CONN_CNT];
 
 };
@@ -1753,6 +1756,11 @@ static void turn_on_state(pj_turn_session *sess,
 }
 
 
+void ice_tcp_frame_turn(pj_turn_sock *sock)
+{
+    sock->ice_framing = PJ_TRUE;
+}
+
 static void dataconn_cleanup(tcp_data_conn_t *conn)
 {
     unsigned gen = conn->gen + 1;
@@ -1798,12 +1806,33 @@ static pj_bool_t dataconn_on_data_read(pj_activesock_t *asock,
     while (*remainder > 0) {
         if (conn->state == DATACONN_STATE_READY) {
             /* Application data, dropped once we are shutting down */
-            if (turn_sock->cb.on_rx_data && !turn_sock->is_shutting_down) {
-                (*turn_sock->cb.on_rx_data)(turn_sock, data, (unsigned)*remainder,
-                                            &conn->peer_addr,
-                                            conn->peer_addr_len);
-            }
+            pj_uint8_t *input = (pj_uint8_t*)data;
+            pj_size_t left = *remainder;
             *remainder = 0;
+            while (left && turn_sock->cb.on_rx_data &&
+                   !turn_sock->is_shutting_down && conn->gen == gen)
+            {
+                pj_uint8_t *frame = input;
+                unsigned len = (unsigned)left;
+                if (turn_sock->ice_framing) {
+                    status = ice_tcp_read_frame(&conn->reader, conn->pool,
+                                                &input, &left, &frame, &len);
+                    if (status == PJ_EPENDING)
+                        break;
+                    if (status != PJ_SUCCESS) {
+                        PJ_PERROR(2, (turn_sock->obj_name, status,
+                                      "TURN ICE-TCP frame"));
+                        dataconn_cleanup(conn);
+                        --turn_sock->data_conn_cnt;
+                        break;
+                    }
+                } else {
+                    left = 0;
+                }
+                turn_sock->cb.on_rx_data(turn_sock, frame, len,
+                                         &conn->peer_addr,
+                                         conn->peer_addr_len);
+            }
         } else if (conn->state == DATACONN_STATE_CONN_BINDING) {
             /* Waiting for ConnectionBind response */
             pj_bool_t is_stun;
