@@ -1784,6 +1784,7 @@ struct wvp_sess
 {
     struct wvp_test *test;
     pj_ice_sess     *ice;
+    pj_ice_cand_transport transport;
     pj_sockaddr      addr;      /* This session's transport address.    */
     pj_str_t         ufrag;
     pj_str_t         pass;
@@ -1937,7 +1938,7 @@ static pj_status_t wvp_create_sess(struct wvp_test *t, struct wvp_sess *s,
                                   PJ_ICE_CAND_TYPE_HOST, 65535, &fnd,
                                   &s->addr, &s->addr, &s->addr,
                                   pj_sockaddr_get_len(&s->addr), &cand_id,
-                                  PJ_CAND_UDP);
+                                  s->transport);
     return status;
 }
 
@@ -2180,6 +2181,110 @@ on_return:
 
     return rc;
 }
+
+#if PJ_HAS_TCP
+static pj_status_t tcp_pending(pj_ice_sess *ice, unsigned id)
+{
+    PJ_UNUSED_ARG(ice);
+    PJ_UNUSED_ARG(id);
+    return PJ_EPENDING;
+}
+
+/* A passive listener must accept checks before or after the SDP answer.
+ * Without a caller it must eventually fail, not wait indefinitely.
+ */
+static int passive_tcp_run(pj_bool_t early)
+{
+    app_sess_t app;
+    struct wvp_test t;
+    struct wvp_sess a, b;
+    pj_ice_sess_options opt;
+    unsigned i;
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -10;
+    pj_bzero(&t, sizeof(t));
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+    t.stun_cfg = &app.stun_cfg;
+    t.pool = app.pool;
+    pj_list_init(&t.txq);
+    t.caller = &a;
+    t.callee = &b;
+    a.transport = PJ_CAND_TCP_ACTIVE;
+    b.transport = PJ_CAND_TCP_PASSIVE;
+    if (wvp_create_sess(&t, &a, "active", PJ_ICE_SESS_ROLE_CONTROLLING,
+                        34510, -2) ||
+        wvp_create_sess(&t, &b, "passive", PJ_ICE_SESS_ROLE_CONTROLLED,
+                        34511, -2))
+    {
+        rc = -11; goto done;
+    }
+    a.ice->cb.wait_tcp_connection = &tcp_pending;
+    pj_sockaddr_set_port(&a.ice->lcand[0].addr, 9);
+    pj_ice_sess_options_default(&opt);
+    opt.aggressive = PJ_FALSE;
+    opt.agent_passive_timeout = opt.wait_valid_pair_timeout = 200;
+    if (pj_ice_sess_set_options(a.ice, &opt) ||
+        pj_ice_sess_set_options(b.ice, &opt))
+    {
+        rc = -12; goto done;
+    }
+    if (early) {
+        if (pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 1,
+                                           b.ice->lcand) ||
+            pj_ice_sess_start_check(a.ice))
+        {
+            rc = -13; goto done;
+        }
+        for (i=0; i<200 && !a.completed; ++i) {
+            wvp_poll(&t, 5);
+            if (a.ice->clist.checks[0].state ==
+                PJ_ICE_SESS_CHECK_STATE_PENDING)
+            {
+                ice_sess_on_peer_connection(a.ice, WVP_TP_ID, PJ_SUCCESS,
+                                            &b.addr);
+            }
+        }
+        if (!a.completed || a.status != PJ_SUCCESS ||
+            !a.ice->comp[0].nominated_check)
+        {
+            rc = -14; goto done;
+        }
+    }
+
+    if (pj_ice_sess_create_check_list(b.ice, &a.ufrag, &a.pass, 1,
+                                       a.ice->lcand) ||
+        b.ice->clist.count != 0 || pj_ice_sess_start_check(b.ice))
+    {
+        rc = -15; goto done;
+    }
+    if (!early && b.ice->is_complete) {
+        rc = -16; goto done;
+    }
+    for (i=0; i<200 && !b.completed; ++i)
+        wvp_poll(&t, 5);
+    if (t.shim_err || !b.completed ||
+        (early && (b.status != PJ_SUCCESS ||
+                   !b.ice->comp[0].nominated_check)) ||
+        (!early && b.status != PJNATH_EICEFAILED))
+    {
+        rc = -17;
+    }
+done:
+    if (a.ice) pj_ice_sess_destroy(a.ice);
+    if (b.ice) pj_ice_sess_destroy(b.ice);
+    destroy_stun_config(&app);
+    return rc;
+}
+
+int ice_passive_tcp_test(void)
+{
+    int rc = passive_tcp_run(PJ_TRUE);
+    return rc ? rc : passive_tcp_run(PJ_FALSE);
+}
+#endif
 
 /*****************************************************************************
  * The remote agent chooses the XOR-MAPPED-ADDRESS of its responses. When
