@@ -2185,6 +2185,86 @@ on_return:
 }
 
 #if PJ_HAS_TCP
+/* Both components advertise port 9. Neither may bind or listen on it. */
+static int tcp_mapping_run(unsigned transports)
+{
+    app_sess_t app;
+    pj_ice_strans_cfg cfg;
+    pj_ice_strans_cb cb;
+    pj_ice_strans *ice = NULL;
+    pj_str_t local = pj_str((char*)"127.0.0.1");
+    pj_str_t mapped = pj_str((char*)"192.0.2.1");
+    pj_stun_sock_cfg *map;
+    unsigned i, comp_cnt = PJ_MIN(2, PJ_ICE_MAX_COMP);
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -10;
+    pj_ice_strans_cfg_default(&cfg);
+    cfg.stun_cfg = app.stun_cfg;
+    cfg.protocol = PJ_ICE_TP_TCP;
+    cfg.stun_tp_cnt = transports;
+    pj_ice_strans_stun_cfg_default(&cfg.stun_tp[0]);
+    cfg.stun_tp[0].conn_type = PJ_STUN_TP_TCP;
+    cfg.stun_tp[0].loop_addr = PJ_TRUE;
+    if (pj_sockaddr_init(pj_AF_INET(), &cfg.stun_tp[0].cfg.bound_addr,
+                         &local, 0))
+    {
+        rc = -11; goto done;
+    }
+    cfg.stun_tp[transports-1] = cfg.stun_tp[0];
+    map = &cfg.stun_tp[transports-1].cfg;
+    map->user_mapping_cnt = comp_cnt;
+    for (i=0; i<map->user_mapping_cnt; ++i) {
+        map->user_mapping[i].tp_type = PJ_CAND_TCP_ACTIVE;
+        if (pj_sockaddr_init(pj_AF_INET(), &map->user_mapping[i].local_addr,
+                             &local, 9) ||
+            pj_sockaddr_init(pj_AF_INET(), &map->user_mapping[i].mapped_addr,
+                             &mapped, 9))
+        {
+            rc = -12; goto done;
+        }
+    }
+    pj_bzero(&cb, sizeof(cb));
+    if (pj_ice_strans_create("mapped", &cfg, comp_cnt, NULL, &cb, &ice) ||
+        pj_ice_strans_init_ice(ice, PJ_ICE_SESS_ROLE_CONTROLLING, NULL, NULL))
+    {
+        rc = -13; goto done;
+    }
+    for (i=0; i<map->user_mapping_cnt; ++i) {
+        pj_ice_sess_cand c[PJ_ICE_ST_MAX_CAND];
+        unsigned j, count = PJ_ARRAY_SIZE(c);
+
+        if (pj_ice_strans_enum_cands(ice, i+1, &count, c)) {
+            rc = -14; goto done;
+        }
+        for (j=0; j<count; ++j) {
+            if (c[j].type == PJ_ICE_CAND_TYPE_SRFLX &&
+                c[j].transport == PJ_CAND_TCP_ACTIVE &&
+                !pj_sockaddr_cmp(&c[j].addr,
+                                 &map->user_mapping[i].mapped_addr))
+            {
+                break;
+            }
+        }
+        if (j == count) {
+            rc = -15; goto done;
+        }
+    }
+done:
+    if (ice) pj_ice_strans_destroy(ice);
+    destroy_stun_config(&app);
+    return rc;
+}
+
+int ice_tcp_mapping_test(void)
+{
+    int rc = tcp_mapping_run(1);
+    if (rc || PJ_ICE_MAX_STUN < 2)
+        return rc;
+    return tcp_mapping_run(2);
+}
+
 int ice_tcp_frame_test(void)
 {
     pj_pool_t *pool;
