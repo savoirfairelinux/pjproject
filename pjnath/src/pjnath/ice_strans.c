@@ -562,6 +562,9 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
     pj_ice_strans_stun_cfg *nat_cfg = &ice_st->cfg.stun_tp[idx];
     pj_stun_sock_cfg *sock_cfg  = &nat_cfg->cfg;
     unsigned comp_idx = comp->comp_id - 1;
+    const pj_ice_sess_cand *base = NULL;
+    const pj_sockaddr *laddr, *maddr;
+    unsigned i;
     pj_stun_sock_cb sock_cb;
     sock_user_data *data;
     pj_status_t status;
@@ -569,8 +572,8 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
     PJ_ASSERT_RETURN(max_cand_cnt > 0, PJ_ETOOSMALL);
     PJ_ASSERT_RETURN(nat_cfg->cfg.user_mapping_cnt > comp_idx, PJ_ETOOSMALL);
 
-    pj_sockaddr *laddr = &nat_cfg->cfg.user_mapping[comp_idx].local_addr;
-    pj_sockaddr *maddr = &nat_cfg->cfg.user_mapping[comp_idx].mapped_addr;
+    laddr = &sock_cfg->user_mapping[comp_idx].local_addr;
+    maddr = &sock_cfg->user_mapping[comp_idx].mapped_addr;
 
     pj_bzero(&sock_cb, sizeof(sock_cb));
     sock_cb.on_rx_data = &stun_on_rx_data;
@@ -605,8 +608,16 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
     cand->comp_id = (pj_uint8_t) comp->comp_id;
     cand->transport = nat_cfg->cfg.user_mapping[comp_idx].tp_type;
 
-    /* Set the user mappings if availlabe. */
-    pj_sockaddr_cp(&sock_cfg->bound_addr, laddr);
+    for (i=0; i<comp->cand_cnt; ++i) {
+        const pj_ice_sess_cand *host = &comp->cand_list[i];
+        if (host->type == PJ_ICE_CAND_TYPE_HOST &&
+            host->transport == cand->transport &&
+            pj_sockaddr_cmp(laddr, &host->addr) == 0)
+        {
+            base = host;
+            break;
+        }
+    }
 
     {
         char localStr[PJ_INET6_ADDRSTRLEN+8];
@@ -619,18 +630,26 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
             comp->comp_id, idx));
     }
 
-    /* Allocate and initialize STUN socket data */
-    data = PJ_POOL_ZALLOC_T(ice_st->pool, sock_user_data);
-    data->comp = comp;
-    data->transport_id = cand->transport_id;
-
-    /* Create the STUN transport */
-    status = pj_stun_sock_create(&ice_st->cfg.stun_cfg, NULL,
-                nat_cfg->af, nat_cfg->conn_type,
-                &sock_cb, sock_cfg, data,
-                &comp->stun[idx].sock);
-    if (status != PJ_SUCCESS)
-        return status;
+    /* An active mapping advertises port 9, not another listening socket. */
+    if (cand->transport == PJ_CAND_TCP_ACTIVE && base) {
+        cand->transport_id = base->transport_id;
+    } else {
+        pj_sockaddr_cp(&sock_cfg->bound_addr, laddr);
+        if (cand->transport == PJ_CAND_TCP_ACTIVE) {
+            status = pj_sockaddr_set_port(&sock_cfg->bound_addr, 0);
+            if (status != PJ_SUCCESS)
+                return status;
+        }
+        data = PJ_POOL_ZALLOC_T(ice_st->pool, sock_user_data);
+        data->comp = comp;
+        data->transport_id = cand->transport_id;
+        status = pj_stun_sock_create(&ice_st->cfg.stun_cfg, NULL,
+                                      nat_cfg->af, nat_cfg->conn_type,
+                                      &sock_cb, sock_cfg, data,
+                                      &comp->stun[idx].sock);
+        if (status != PJ_SUCCESS)
+            return status;
+    }
 
     /* Update and commit NAT-assisted candidate. */
     pj_sockaddr_cp(&cand->addr, maddr);
@@ -641,35 +660,20 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
     comp->cand_cnt++;
     max_cand_cnt--;
 
-    // Check if we already have a matching host candidate for
-    // this srflx candidate
-
-    /* Find the base for this candidate */
-    unsigned j=0;
-    for (; j<comp->cand_cnt; j++) {
-        pj_ice_sess_cand *host = &comp->cand_list[j];
-
-        if (host->type != PJ_ICE_CAND_TYPE_HOST)
-            continue;
-
-        if (pj_sockaddr_cmp(&cand->base_addr, &host->addr) == 0) {
-            /* Found a matching host cadidate */
-            break;
-        }
-    }
-
     /* Add local address as a host candidate if not already present. */
-    if (j == comp->cand_cnt && nat_cfg->max_host_cands) {
+    if (!base && nat_cfg->max_host_cands) {
         pj_stun_sock_info stun_sock_info;
+        unsigned cand_cnt = 0;
+
         pj_memset(&stun_sock_info, 0, sizeof(stun_sock_info));
         stun_sock_info.alias_cnt = 1;
         pj_sockaddr_cp(&stun_sock_info.aliases[0], laddr);
-        unsigned cand_cnt = 0;
-        status = add_local_candidate(cand, idx, 0, &cand_cnt, &max_cand_cnt,
-                    stun_sock_info, ice_st, comp, cand->transport);
+        return add_local_candidate(cand, idx, 0, &cand_cnt, &max_cand_cnt,
+                                   stun_sock_info, ice_st, comp,
+                                   cand->transport);
     }
 
-    return status;
+    return PJ_SUCCESS;
 }
 
 static pj_status_t add_stun_and_host(pj_ice_strans *ice_st,
