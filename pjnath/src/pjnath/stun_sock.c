@@ -17,6 +17,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 #include <pjnath/stun_sock.h>
+#include "ice_tcp.h"
 #include <pjnath/errno.h>
 #include <pjnath/stun_transaction.h>
 #include <pjnath/stun_session.h>
@@ -24,6 +25,7 @@
 #include <pj/activesock.h>
 #include <pj/addr_resolv.h>
 #include <pj/array.h>
+#include <pj/compat/socket.h>
 #include <pj/assert.h>
 #include <pj/ip_helper.h>
 #include <pj/log.h>
@@ -50,6 +52,10 @@ typedef struct outgoing_sock {
     pj_activesock_t *sock;
     pj_sockaddr     addr;
     int             addr_len;
+#if PJ_HAS_TCP
+    ice_tcp_path   *path;
+    pj_bool_t       connected;
+#endif
 } outgoing_sock;
 
 typedef struct incoming_sock {
@@ -58,6 +64,11 @@ typedef struct incoming_sock {
     pj_sockaddr     addr;
     int             addr_len;
 } incoming_sock;
+
+typedef struct tcp_route {
+    pj_activesock_t     *sock;
+    const pj_sockaddr_t *peer;
+} tcp_route;
 
 typedef struct rx_buf {
     pj_activesock_t *asock;
@@ -91,6 +102,7 @@ struct pj_stun_sock
     pj_activesock_t     *active_sock;   /* Active socket object     */
 #if PJ_HAS_TCP
     pj_bool_t            no_new_socket;
+    tcp_route            route;
     int	                 outgoing_nb;
     outgoing_sock	     outgoing_socks[PJ_ICE_MAX_CHECKS];
     int	                 incoming_nb;
@@ -660,9 +672,19 @@ static pj_bool_t parse_rx_packet(pj_activesock_t *asock,
 	continue;
 
 process_app_data:
-	if (stun_sock->cb.on_rx_data)
-	    (*stun_sock->cb.on_rx_data)(stun_sock, current_packet,
-					(unsigned)leftover, rx_addr, sock_addr_len);
+        if (stun_sock->cb.on_rx_data) {
+#if PJ_HAS_TCP
+            tcp_route saved = stun_sock->route;
+            stun_sock->route.sock = asock;
+            stun_sock->route.peer = rx_addr;
+#endif
+            (*stun_sock->cb.on_rx_data)(stun_sock, current_packet,
+                                       (unsigned)leftover, rx_addr,
+                                       sock_addr_len);
+#if PJ_HAS_TCP
+            stun_sock->route = saved;
+#endif
+        }
 
 	result &= status != PJ_EGONE ? PJ_TRUE : PJ_FALSE;
     } while (parsed < size && result);
@@ -683,26 +705,34 @@ static pj_bool_t on_data_read(pj_activesock_t *asock,
     if (!(stun_sock = (pj_stun_sock *)pj_activesock_get_user_data(asock)))
 	return PJ_FALSE;
 
-    pj_stun_session_cb *cb = pj_stun_session_callback(stun_sock->stun_sess);
     /* Log socket error or disconnection */
     if (status != PJ_SUCCESS) {
-	if (stun_sock->conn_type == PJ_STUN_TP_UDP
-	    || (status != PJ_EEOF && status != 120104 && status != 130054))
-	{
-	    PJ_PERROR(2, (stun_sock->obj_name, status, "read() error"));
-	} else if (status == 120104
-		   || status == 130054 /* RESET BY PEER */)
-	{
-	    for (int i = 0; i <= stun_sock->outgoing_nb; ++i)
-		if (stun_sock->outgoing_socks[i].sock == asock
-		    && cb
-		    && (cb->on_peer_reset_connection))
-		{
-		    (cb->on_peer_reset_connection)(stun_sock->stun_sess,
-						   &stun_sock->outgoing_socks[i].addr);
-		}
-	}
-	return PJ_FALSE;
+#if PJ_HAS_TCP
+        int i;
+        pj_stun_session_cb *cb;
+
+        if (status != PJ_EEOF)
+            PJ_PERROR(4, (stun_sock->obj_name, status, "TCP read failed"));
+        pj_grp_lock_acquire(stun_sock->grp_lock);
+        cb = pj_stun_session_callback(stun_sock->stun_sess);
+        for (i=0; i<=stun_sock->outgoing_nb; ++i) {
+            outgoing_sock *os = &stun_sock->outgoing_socks[i];
+            if (os->sock != asock)
+                continue;
+            os->connected = PJ_FALSE;
+            if (os->path) {
+                os->path->notify(stun_sock, status, &os->addr,
+                                 os->path->tsx_id, PJ_TRUE);
+            } else if (cb && cb->on_peer_reset_connection &&
+                       status == PJ_STATUS_FROM_OS(OSERR_ECONNRESET)) {
+                cb->on_peer_reset_connection(stun_sock->stun_sess,
+                                              &os->addr);
+            }
+            break;
+        }
+        pj_grp_lock_release(stun_sock->grp_lock);
+#endif
+        return PJ_FALSE;
     }
 #if PJ_HAS_TCP
     pj_sockaddr_t *rx_addr = NULL;
@@ -721,6 +751,8 @@ static pj_bool_t on_data_read(pj_activesock_t *asock,
 		sock_addr_len = stun_sock->incoming_socks[i].addr_len;
 	    }
     }
+    if (!rx_addr)
+        return PJ_FALSE;
     return parse_rx_packet(asock, data, size, rx_addr, sock_addr_len);
 #else
     return PJ_FALSE;
@@ -1207,12 +1239,23 @@ static pj_status_t stun_sock_sendto( pj_stun_sock *stun_sock,
     if (stun_sock->conn_type == PJ_STUN_TP_UDP) {
 	status = pj_activesock_sendto(stun_sock->active_sock, send_key,
 				      pkt, &size, flag, dst_addr, addr_len);
+#if PJ_HAS_TCP
+    } else if (!call_cb && stun_sock->route.sock &&
+               pj_sockaddr_cmp(stun_sock->route.peer, dst_addr) == 0)
+    {
+        /* A STUN response or first check must go over the socket which
+         * triggered it, even with another path to the same destination.
+         */
+        status = pj_activesock_send(stun_sock->route.sock, send_key,
+                                    pkt, &size, flag);
+#endif
     } else {
 #if PJ_HAS_TCP
 	pj_bool_t is_outgoing = PJ_FALSE;
 	pj_bool_t is_incoming = PJ_FALSE;
 	for (int i = 0; i <= stun_sock->outgoing_nb; ++i) {
-	    if (stun_sock->outgoing_socks[i].sock != NULL
+	    if (stun_sock->outgoing_socks[i].connected
+            && stun_sock->outgoing_socks[i].sock != NULL
 	    && pj_sockaddr_cmp(&stun_sock->outgoing_socks[i].addr, dst_addr) == 0) {
 		is_outgoing = PJ_TRUE;
 		status = pj_activesock_send(stun_sock->outgoing_socks[i].sock,
@@ -1270,38 +1313,54 @@ PJ_DEF(pj_status_t) pj_stun_sock_sendto2(pj_stun_sock *stun_sock,
 
 #if PJ_HAS_TCP
 
+static void close_outgoing(outgoing_sock *os)
+{
+    if (os->sock) {
+        pj_activesock_set_user_data(os->sock, NULL);
+        pj_activesock_close(os->sock);
+    } else if (os->fd != PJ_INVALID_SOCKET) {
+        pj_sock_close(os->fd);
+    }
+    os->sock = NULL;
+    os->fd = PJ_INVALID_SOCKET;
+    os->connected = PJ_FALSE;
+}
+
 PJ_DECL(pj_status_t) pj_stun_sock_connect(pj_stun_sock *stun_sock,
                                           const pj_sockaddr_t *remote_addr,
                                           int af,
                                           int nb_check)
 {
 
-    pj_grp_lock_acquire(stun_sock->grp_lock);
     int sock_type = pj_SOCK_STREAM();
-
-    outgoing_sock* os = &stun_sock->outgoing_socks[nb_check];
+    outgoing_sock *os = &stun_sock->outgoing_socks[nb_check];
     pj_sock_t *fd = &os->fd;
     pj_activesock_t **asock = &os->sock;
-
     pj_sockaddr_t *addr = &os->addr;
+    pj_status_t status;
+
+    pj_grp_lock_acquire(stun_sock->grp_lock);
     os->addr_len = pj_sockaddr_get_len(remote_addr);
-
-
-    pj_status_t status = pj_sock_socket(af, sock_type, 0, fd);
-    if (status != PJ_SUCCESS) {
-        pj_stun_sock_destroy(stun_sock);
-        pj_grp_lock_release(stun_sock->grp_lock);
-        return status;
+    os->connected = PJ_FALSE;
+    *fd = PJ_INVALID_SOCKET;
+    *asock = NULL;
+    status = pj_sock_socket(af, sock_type | pj_SOCK_CLOEXEC(), 0, fd);
+    if (status != PJ_SUCCESS)
+        goto fail;
+    if (os->path) {
+        pj_sockaddr local = os->path->base;
+        /* Active port 9 is an SDP placeholder, not a local bind port. */
+        pj_sockaddr_set_port(&local, 0);
+        status = pj_sock_bind(*fd, &local, pj_sockaddr_get_len(&local));
+        if (status != PJ_SUCCESS)
+            goto fail;
     }
 
     /* Apply QoS, if specified */
     status = pj_sock_apply_qos2(*fd, stun_sock->cfg.qos_type,
                                 &stun_sock->cfg.qos_params, 2, stun_sock->obj_name, NULL);
-    if (status != PJ_SUCCESS && !stun_sock->cfg.qos_ignore_error) {
-        pj_stun_sock_destroy(stun_sock);
-        pj_grp_lock_release(stun_sock->grp_lock);
-        return status;
-    }
+    if (status != PJ_SUCCESS && !stun_sock->cfg.qos_ignore_error)
+        goto fail;
 
     /* Apply socket buffer size */
     if (stun_sock->cfg.so_rcvbuf_size > 0) {
@@ -1358,12 +1417,9 @@ PJ_DECL(pj_status_t) pj_stun_sock_connect(pj_stun_sock *stun_sock,
                                       sock_type, &activesock_cfg,
                                       stun_sock->stun_cfg.ioqueue, &activesock_cb,
                                       stun_sock, asock);
-        if (status != PJ_SUCCESS) {
-            pj_grp_lock_release(stun_sock->grp_lock);
-            return status;
-        }
+        if (status != PJ_SUCCESS)
+            goto fail;
 
-        pj_sockaddr_init(stun_sock->af, addr, NULL, 0);
         pj_sockaddr_cp(addr, remote_addr);
 
         status = pj_activesock_start_connect(
@@ -1375,11 +1431,15 @@ PJ_DECL(pj_status_t) pj_stun_sock_connect(pj_stun_sock *stun_sock,
             char addrinfo[PJ_INET6_ADDRSTRLEN+8];
             pj_perror(3, stun_sock->pool->obj_name, status, "Failed to connect to %s",
                       pj_sockaddr_print(addr, addrinfo, sizeof(addrinfo), 3));
-            pj_grp_lock_release(stun_sock->grp_lock);
-            return status;
+            goto fail;
         }
     }
 
+    pj_grp_lock_release(stun_sock->grp_lock);
+    return status;
+
+fail:
+    close_outgoing(os);
     pj_grp_lock_release(stun_sock->grp_lock);
     return status;
 }
@@ -1419,7 +1479,7 @@ PJ_DECL(pj_status_t) pj_stun_sock_reconnect_active(pj_stun_sock *stun_sock,
     for (int i = 0; i <= stun_sock->outgoing_nb; ++i) {
         if (stun_sock->outgoing_socks[i].sock != NULL
         && pj_sockaddr_cmp(&stun_sock->outgoing_socks[i].addr, remote_addr) == 0) {
-            pj_activesock_close(stun_sock->outgoing_socks[i].sock);
+            close_outgoing(&stun_sock->outgoing_socks[i]);
             return pj_stun_sock_connect(stun_sock, remote_addr, af, i);
         }
     }
@@ -1427,77 +1487,168 @@ PJ_DECL(pj_status_t) pj_stun_sock_reconnect_active(pj_stun_sock *stun_sock,
 }
 
 
-PJ_DECL(pj_status_t) pj_stun_sock_close(pj_stun_sock *stun_sock,
-                                        const pj_sockaddr_t *remote_addr)
+static pj_bool_t matches_path(const outgoing_sock *os,
+                              const pj_sockaddr *base,
+                              const pj_sockaddr *peer)
 {
-    for (int i = 0; i <= stun_sock->outgoing_nb; ++i) {
-        if (stun_sock->outgoing_socks[i].sock != NULL
-        && pj_sockaddr_cmp(&stun_sock->outgoing_socks[i].addr, remote_addr) == 0) {
-            return pj_activesock_close(stun_sock->outgoing_socks[i].sock);
-        }
-    }
-
-    for (int i = 0; i <= stun_sock->incoming_nb; ++i) {
-        if (stun_sock->incoming_socks[i].sock != NULL
-        && pj_sockaddr_cmp(&stun_sock->incoming_socks[i].addr, remote_addr) == 0) {
-            return pj_activesock_close(stun_sock->incoming_socks[i].sock);
-        }
-    }
-    return PJ_EINVAL;
+    return peer && pj_sockaddr_cmp(&os->addr, peer) == 0 &&
+           (!base || (os->path && pj_sockaddr_cmp(&os->path->base, base) == 0));
 }
 
-
-PJ_DECL(pj_status_t) pj_stun_sock_close_all_except(pj_stun_sock *stun_sock, const pj_sockaddr_t *remote_addr)
+/* The group's lock serializes the callback and its synchronous STUN send. */
+static void notify_path(pj_stun_sock *sock, pj_activesock_t *asock,
+                        const ice_tcp_path *path, const pj_sockaddr *peer,
+                        pj_status_t status)
 {
-    stun_sock->no_new_socket = PJ_TRUE;
-    for (int i = 0; i <= stun_sock->outgoing_nb; ++i) {
-        if (stun_sock->outgoing_socks[i].sock != NULL
-        && pj_sockaddr_cmp(&stun_sock->outgoing_socks[i].addr, remote_addr) != 0) {
-            pj_activesock_close(stun_sock->outgoing_socks[i].sock);
-        }
-    }
+    tcp_route saved = sock->route;
+    sock->route.sock = asock;
+    sock->route.peer = peer;
+    path->notify(sock, status, peer, path->tsx_id, PJ_FALSE);
+    sock->route = saved;
+}
 
-    for (int i = 0; i <= stun_sock->incoming_nb; ++i) {
-        if (stun_sock->incoming_socks[i].sock != NULL
-        && pj_sockaddr_cmp(&stun_sock->incoming_socks[i].addr, remote_addr) != 0) {
-            pj_activesock_close(stun_sock->incoming_socks[i].sock);
+pj_status_t ice_tcp_connect(pj_stun_sock *sock, const ice_tcp_path *path,
+                            const pj_sockaddr *peer, pj_bool_t retry)
+{
+    pj_status_t status = PJ_EINVALIDOP;
+    int i, slot = -1;
+    outgoing_sock *os;
+
+    pj_grp_lock_acquire(sock->grp_lock);
+    if (sock->is_destroying)
+        goto done;
+    for (i=0; !retry && i<=sock->incoming_nb; ++i) {
+        incoming_sock *in = &sock->incoming_socks[i];
+        pj_sockaddr local;
+        int len = sizeof(local);
+        if (in->sock && pj_sockaddr_cmp(&in->addr, peer) == 0 &&
+            pj_sock_getsockname(in->fd, &local, &len) == PJ_SUCCESS &&
+            pj_sockaddr_cmp(&local, &path->base) == 0)
+        {
+            notify_path(sock, in->sock, path, &in->addr, PJ_SUCCESS);
+            status = PJ_SUCCESS;
+            goto done;
         }
     }
-    return PJ_SUCCESS;
+    for (i=0; i<=sock->outgoing_nb; ++i) {
+        os = &sock->outgoing_socks[i];
+        if (!os->sock) {
+            if (slot < 0)
+                slot = i;
+            continue;
+        }
+        if (!matches_path(os, &path->base, peer))
+            continue;
+        if (os->connected && !retry) {
+            *os->path = *path;
+            notify_path(sock, os->sock, os->path, &os->addr, PJ_SUCCESS);
+            status = PJ_SUCCESS;
+            goto done;
+        }
+        close_outgoing(os);
+        slot = i;
+        break;
+    }
+    if (slot < 0) {
+        if (sock->outgoing_nb + 1 >= (int)PJ_ARRAY_SIZE(sock->outgoing_socks)) {
+            status = PJ_ETOOMANYCONN;
+            goto done;
+        }
+        slot = ++sock->outgoing_nb;
+    }
+    os = &sock->outgoing_socks[slot];
+    if (!os->path)
+        os->path = PJ_POOL_ALLOC_T(sock->pool, ice_tcp_path);
+    *os->path = *path;
+    status = pj_stun_sock_connect(sock, peer, peer->addr.sa_family, slot);
+done:
+    pj_grp_lock_release(sock->grp_lock);
+    return status;
+}
+
+pj_status_t ice_tcp_close(pj_stun_sock *sock, const pj_sockaddr *base,
+                          const pj_sockaddr *peer, pj_bool_t keep)
+{
+    int i;
+    pj_status_t status = keep ? PJ_SUCCESS : PJ_ENOTFOUND;
+
+    pj_grp_lock_acquire(sock->grp_lock);
+    if (keep)
+        sock->no_new_socket = PJ_TRUE;
+    for (i=0; i<=sock->outgoing_nb; ++i) {
+        outgoing_sock *os = &sock->outgoing_socks[i];
+        if (os->sock && matches_path(os, base, peer) != keep) {
+            close_outgoing(os);
+            status = PJ_SUCCESS;
+        }
+    }
+    for (i=0; i<=sock->incoming_nb && (keep || !base); ++i) {
+        incoming_sock *is = &sock->incoming_socks[i];
+        pj_bool_t match = peer && pj_sockaddr_cmp(&is->addr, peer) == 0;
+        if (is->sock && match != keep) {
+            pj_activesock_set_user_data(is->sock, NULL);
+            pj_activesock_close(is->sock);
+            is->sock = NULL;
+            is->fd = PJ_INVALID_SOCKET;
+            status = PJ_SUCCESS;
+        }
+    }
+    pj_grp_lock_release(sock->grp_lock);
+    return status;
+}
+
+PJ_DEF(pj_status_t) pj_stun_sock_close(pj_stun_sock *sock,
+                                       const pj_sockaddr_t *peer)
+{
+    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, PJ_FALSE);
+}
+
+PJ_DEF(pj_status_t) pj_stun_sock_close_all_except(pj_stun_sock *sock,
+                                                 const pj_sockaddr_t *peer)
+{
+    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, PJ_TRUE);
 }
 
 static pj_bool_t on_connect_complete(pj_activesock_t *asock, pj_status_t status)
 {
-    pj_stun_sock *stun_sock;
-    stun_sock = (pj_stun_sock *)pj_activesock_get_user_data(asock);
+    pj_stun_sock *sock = (pj_stun_sock*)pj_activesock_get_user_data(asock);
+    outgoing_sock *os;
+    pj_bool_t active = PJ_FALSE;
+    int i;
 
-    pj_sockaddr remote_addr;
-    pj_bool_t addr_found = PJ_FALSE;
-
-    // Get remote connected address
-    for (int i = 0 ; i <= stun_sock->outgoing_nb ; ++i) {
-        if (stun_sock->outgoing_socks[i].sock == asock) {
-            pj_sockaddr_cp(&remote_addr, &stun_sock->outgoing_socks[i].addr);
-            addr_found = PJ_TRUE;
-            break;
+    if (!sock)
+        return PJ_FALSE;
+    pj_grp_lock_acquire(sock->grp_lock);
+    if (sock->is_destroying)
+        goto done;
+    for (i=0; i<=sock->outgoing_nb; ++i) {
+        os = &sock->outgoing_socks[i];
+        if (os->sock != asock)
+            continue;
+        if (status == PJ_SUCCESS) {
+            status = pj_activesock_start_read(asock, sock->pool,
+                                              sock->cfg.max_pkt_size, 0);
         }
+        os->connected = status == PJ_SUCCESS;
+        if (os->path) {
+            notify_path(sock, asock, os->path, &os->addr, status);
+        } else {
+            pj_stun_session_cb *cb = pj_stun_session_callback(sock->stun_sess);
+            if (cb && cb->on_peer_connection)
+                cb->on_peer_connection(sock->stun_sess, status, &os->addr);
+        }
+        if (!sock->is_destroying && os->sock == asock) {
+            if (status == PJ_SUCCESS)
+                active = PJ_TRUE;
+            else
+                close_outgoing(os);
+        }
+        break;
     }
-    if (!addr_found)
-        return PJ_FALSE;
-
-    pj_stun_session_cb *cb = pj_stun_session_callback(stun_sock->stun_sess);
-    if (!cb->on_peer_connection)
-        return PJ_FALSE;
-
-
-    if (status == PJ_SUCCESS) {
-        status = pj_activesock_start_read(asock, stun_sock->pool,
-                                        stun_sock->cfg.max_pkt_size, 0);
-    }
-    (cb->on_peer_connection)(stun_sock->stun_sess, status, &remote_addr);
-    return status != PJ_SUCCESS;
+done:
+    pj_grp_lock_release(sock->grp_lock);
+    return active;
 }
-
 #endif
 
 /* This callback is called by the STUN session to send packet */
