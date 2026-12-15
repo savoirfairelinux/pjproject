@@ -72,8 +72,6 @@ enum timer_type
 {
     TIMER_NONE,                 /**< Timer not active                   */
     TIMER_COMPLETION_CALLBACK,  /**< Call on_ice_complete() callback    */
-    TIMER_CONTROLLING_TCP_PASSIVE_TIMEOUT,
-                                /**< Wait for passive TCP connection.     */
     TIMER_CONTROLLED_WAIT_NOM,  /**< Controlled agent is waiting for
                                      controlling agent to send connectivity
                                      check with nominated flag after it has
@@ -1326,11 +1324,6 @@ static void on_timer(pj_timer_heap_t *th, pj_timer_entry *te)
     }
 
     switch (type) {
-	case TIMER_CONTROLLING_TCP_PASSIVE_TIMEOUT:
-	LOG4((ice->obj_name,
-	      "Controlling agent timed-out while waiting for incoming TCP checks. Set state to failed!"));
-	on_ice_complete(ice, PJNATH_EICEFAILED);
-	break;
     case TIMER_CONTROLLED_WAIT_NOM:
         LOG4((ice->obj_name,
               "Controlled agent timed-out in waiting for the controlling "
@@ -1559,6 +1552,36 @@ static void update_comp_check(pj_ice_sess *ice, unsigned comp_id,
     }
 }
 
+/* RFC 6544 section 6.2 removes local passive pairs from the checklist,
+ * not from the set of candidates which can receive a triggered check.
+ */
+static pj_bool_t has_passive_tcp_pair(const pj_ice_sess *ice)
+{
+#if PJ_HAS_TCP
+    unsigned i, j;
+
+    for (i=0; i<ice->lcand_cnt; ++i) {
+        const pj_ice_sess_cand *local = &ice->lcand[i];
+
+        if (local->transport != PJ_CAND_TCP_PASSIVE)
+            continue;
+        for (j=0; j<ice->rcand_cnt; ++j) {
+            const pj_ice_sess_cand *remote = &ice->rcand[j];
+
+            if (remote->transport == PJ_CAND_TCP_ACTIVE &&
+                remote->comp_id == local->comp_id &&
+                remote->addr.addr.sa_family == local->addr.addr.sa_family)
+            {
+                return PJ_TRUE;
+            }
+        }
+    }
+#else
+    PJ_UNUSED_ARG(ice);
+#endif
+    return PJ_FALSE;
+}
+
 /* All of the agent's own connectivity checks have completed but there is no
  * valid pair yet. Instead of failing immediately, wait for a while: the remote
  * agent may still be able to reach us and trigger a valid pair via incoming
@@ -1570,29 +1593,40 @@ static void update_comp_check(pj_ice_sess *ice, unsigned comp_id,
  */
 static pj_bool_t wait_valid_pair_or_fail(pj_ice_sess *ice)
 {
+    int timeout = ice->opt.wait_valid_pair_timeout;
+
     /* Grace timer already running, keep waiting. */
     if (ice->timer.id == TIMER_WAIT_VALID_PAIR)
         return PJ_FALSE;
 
-    if (ice->timer.id == TIMER_NONE &&
-        ice->opt.wait_valid_pair_timeout >= 0)
+    if (ice->role == PJ_ICE_SESS_ROLE_CONTROLLING &&
+        ice->opt.agent_passive_timeout >= 0 && has_passive_tcp_pair(ice))
     {
+        timeout = ice->opt.agent_passive_timeout;
+    }
+
+    if (ice->timer.id == TIMER_NONE && timeout >= 0) {
         pj_time_val delay;
+        pj_status_t status;
 
         delay.sec = 0;
-        delay.msec = ice->opt.wait_valid_pair_timeout;
+        delay.msec = timeout;
         pj_time_val_normalize(&delay);
 
-        pj_timer_heap_schedule_w_grp_lock(ice->stun_cfg.timer_heap,
-                                          &ice->timer, &delay,
-                                          TIMER_WAIT_VALID_PAIR,
-                                          ice->grp_lock);
+        status = pj_timer_heap_schedule_w_grp_lock(ice->stun_cfg.timer_heap,
+                                                   &ice->timer, &delay,
+                                                   TIMER_WAIT_VALID_PAIR,
+                                                   ice->grp_lock);
+        if (status != PJ_SUCCESS) {
+            on_ice_complete(ice, status);
+            return PJ_TRUE;
+        }
 
         LOG5((ice->obj_name,
               "All checks have completed but there is no valid pair yet. "
               "Agent now waits for a valid pair to be created from incoming "
               "checks (timeout=%d msec)",
-              ice->opt.wait_valid_pair_timeout));
+              timeout));
         return PJ_FALSE;
     }
 
@@ -1770,58 +1804,8 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
         }
         no_pending_check = (i == ice->clist.count);
     }
-#if PJ_HAS_TCP
-	pj_bool_t hasTCP = PJ_FALSE;
-#endif
-    for (i=0; i<ice->clist.count; ++i) {
-        pj_ice_sess_check *c = &ice->clist.checks[i];
-
-#if PJ_HAS_TCP
-        if (c && c->lcand &&
-            (
-                c->lcand->transport == PJ_CAND_TCP_ACTIVE
-            )) {
-            hasTCP = PJ_TRUE;
-        }
-#endif
-    }
 
     if (no_pending_check) {
-#if PJ_HAS_TCP
-        if (hasTCP) {
-            // STUN server procedure https://tools.ietf.org/html/rfc6544#section-7.2
-            // An ICE TCP agent, full or lite, MUST be prepared to receive incoming
-            // TCP connection requests on the base of any TCP candidate that is
-            // simultaneous-open or passive.  When the connection request is
-            // received, the agent MUST accept it.
-            // https://tools.ietf.org/html/rfc5245#section-2.6
-            // In that case, allowing ICE to run a little longer might produce
-            // better results.
-            if (ice->timer.id == TIMER_NONE &&
-                ice->opt.agent_passive_timeout >= 0)
-            {
-                pj_time_val delay;
-
-                delay.sec = 0;
-                delay.msec = ice->opt.agent_passive_timeout;
-                pj_time_val_normalize(&delay);
-
-                pj_timer_heap_schedule_w_grp_lock(
-                        ice->stun_cfg.timer_heap,
-                                    &ice->timer, &delay,
-                                    TIMER_CONTROLLING_TCP_PASSIVE_TIMEOUT,
-                                    ice->grp_lock);
-
-                LOG5((ice->obj_name,
-                "All checks have completed but failed. Just "
-                "wait for passive connections to timeout "
-                "(timeout=%d msec)",
-                ice->opt.agent_passive_timeout));
-                return PJ_FALSE;
-            }
-        }
-#endif
-
         /* All checks have completed, but we don't have nominated pair.
         * If agent's role is controlled, check if all components have
         * valid pair. If it does, this means the controlled agent has
@@ -1932,7 +1916,8 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
     if (/*check->err_code == PJ_SUCCESS && */
         ice->role==PJ_ICE_SESS_ROLE_CONTROLLING &&
         !ice->is_nominating &&
-        ice->timer.id == TIMER_NONE)
+        (ice->timer.id == TIMER_NONE ||
+         ice->timer.id == TIMER_WAIT_VALID_PAIR))
     {
         pj_time_val delay;
 
@@ -3056,12 +3041,15 @@ PJ_DEF(pj_status_t) pj_ice_sess_start_check(pj_ice_sess *ice)
 
     PJ_ASSERT_RETURN(ice, PJ_EINVAL);
 
-    /* Checklist must have been created */
-    if (ice->clist.count == 0 && !ice->is_trickling)
-        return PJ_EINVALIDOP;
-
     /* Lock session */
     pj_grp_lock_acquire(ice->grp_lock);
+
+    if (!ice->clist.count && !ice->is_trickling &&
+        !has_passive_tcp_pair(ice))
+    {
+        pj_grp_lock_release(ice->grp_lock);
+        return PJ_EINVALIDOP;
+    }
 
     LOG4((ice->obj_name, "Starting ICE check.."));
     pj_log_push_indent();
@@ -3133,6 +3121,14 @@ PJ_DEF(pj_status_t) pj_ice_sess_start_check(pj_ice_sess *ice)
         pj_log_pop_indent();
     }
     pj_list_init(&ice->early_check);
+
+    if (!clist->count && !ice->is_trickling) {
+        clist_set_state(ice, clist, PJ_ICE_SESS_CHECKLIST_ST_RUNNING);
+        wait_valid_pair_or_fail(ice);
+        pj_grp_lock_release(ice->grp_lock);
+        pj_log_pop_indent();
+        return PJ_SUCCESS;
+    }
 
     /* Start periodic check */
     /* We could start it immediately like below, but lets schedule timer
