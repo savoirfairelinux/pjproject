@@ -2745,10 +2745,11 @@ static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice, unsigned id)
     const pj_ice_sess_check *check = &ice->clist.checks[id];
     pj_stun_sock *sock = tcp_check_sock(ice, check->lcand);
 
-    if (!sock)
+    if (!sock || !check->tdata)
         return PJ_EINVALIDOP;
     return ice_tcp_close(sock, &check->lcand->base_addr,
-                         &check->rcand->addr, PJ_FALSE);
+                         &check->rcand->addr, check->tdata->msg->hdr.tsx_id,
+                         PJ_FALSE);
 }
 
 static pj_status_t ice_close_remaining_tcp(pj_ice_sess *ice)
@@ -2785,7 +2786,7 @@ static pj_status_t ice_close_remaining_tcp(pj_ice_sess *ice)
                                      CREATE_TP_ID(TP_STUN, j);
                 ice_tcp_close(sock, &valid_check->lcand->base_addr,
                               selected ? &valid_check->rcand->addr : NULL,
-                              PJ_TRUE);
+                              NULL, PJ_TRUE);
             }
         }
 	}

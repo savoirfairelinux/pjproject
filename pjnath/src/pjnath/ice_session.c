@@ -134,6 +134,9 @@ typedef struct timer_data
     pj_ice_sess             *ice;
     pj_ice_sess_checklist   *clist;
     pj_time_val              nomination_deadline;
+#if PJ_HAS_TCP
+    pj_hash_table_t         *retry_times;
+#endif
 } timer_data;
 
 
@@ -151,6 +154,8 @@ typedef struct tcp_request
 static void on_timer(pj_timer_heap_t *th, pj_timer_entry *te);
 static pj_bool_t check_ice_complete(pj_ice_sess *ice);
 static void on_tcp_connect_timeout(pj_ice_sess *ice);
+static void check_set_state(pj_ice_sess *ice, pj_ice_sess_check *check,
+                            pj_ice_sess_check_state st, pj_status_t err_code);
 static void on_ice_complete(pj_ice_sess *ice, pj_status_t status);
 static void ice_keep_alive(pj_ice_sess *ice, pj_bool_t send_now);
 static void ice_on_destroy(void *obj);
@@ -509,20 +514,27 @@ static void ice_on_destroy(void *obj)
 }
 
 /* Before TCP connects, the request has not yet been handed to STUN. */
-static void cancel_tcp_connect(pj_ice_sess *ice, unsigned index)
+static void fail_waiting_check(pj_ice_sess *ice, unsigned index,
+                               pj_status_t reason)
 {
     pj_ice_sess_check *c = &ice->clist.checks[index];
-    pj_stun_tx_data *pending;
+    pj_stun_tx_data *pending = NULL;
 
-    if (c->state != PJ_ICE_SESS_CHECK_STATE_PENDING ||
-        c->lcand->transport != PJ_CAND_TCP_ACTIVE || !c->tdata)
+    if (c->state == PJ_ICE_SESS_CHECK_STATE_PENDING &&
+        c->lcand->transport == PJ_CAND_TCP_ACTIVE)
     {
-        return;
+        pending = c->tdata;
     }
-    pending = c->tdata;
-    c->tdata = NULL;
+    /* Reject reentrant completions, but keep the transaction ID available
+     * to the transport until it has closed this particular attempt.
+     */
+    if (!ice->is_destroying)
+        check_set_state(ice, c, PJ_ICE_SESS_CHECK_STATE_FAILED, reason);
+    if (!pending)
+        return;
     if (!ice->is_destroying && ice->cb.close_tcp_connection)
         ice->cb.close_tcp_connection(ice, index);
+    c->tdata = NULL;
     pj_stun_msg_destroy_tdata(pending->sess, pending);
 }
 
@@ -554,7 +566,7 @@ static void destroy_ice(pj_ice_sess *ice,
                                    &ice->timer_connect, TIMER_NONE);
 
     for (i=0; i<ice->clist.count; ++i)
-        cancel_tcp_connect(ice, i);
+        fail_waiting_check(ice, i, PJ_ECANCELLED);
 
     for (i=0; i<ice->comp_cnt; ++i) {
         if (ice->comp[i].stun_sess) {
@@ -1252,8 +1264,12 @@ static pj_status_t prune_checklist(pj_ice_sess *ice,
             for (j=0; j<ice->lcand_cnt; ++j) {
                 pj_ice_sess_cand *host = &ice->lcand[j];
 
-                if (host->type != PJ_ICE_CAND_TYPE_HOST)
+                if (host->type != PJ_ICE_CAND_TYPE_HOST ||
+                    host->comp_id != srflx->comp_id ||
+                    host->transport != srflx->transport)
+                {
                     continue;
+                }
 
                 if (pj_sockaddr_cmp(&srflx->base_addr, &host->addr) == 0) {
                     /* Replace this SRFLX/PRFLX with its BASE */
@@ -1311,7 +1327,11 @@ static pj_status_t prune_checklist(pj_ice_sess *ice,
                 continue;
             }
 
-            if ((licand == ljcand) && (ricand == rjcand)) {
+            if (licand == ljcand &&
+                (ricand == rjcand ||
+                 (licand->transport == PJ_CAND_TCP_ACTIVE &&
+                  pj_sockaddr_cmp(&ricand->addr, &rjcand->addr) == 0)))
+            {
                 reason = "duplicate found";
             } else if ((rjcand == ricand) &&
                        (pj_sockaddr_cmp(&ljcand->base_addr,
@@ -1531,9 +1551,7 @@ static void on_ice_complete(pj_ice_sess *ice, pj_status_t status)
                 if (c->state == PJ_ICE_SESS_CHECK_STATE_PENDING &&
                     c->lcand->transport == PJ_CAND_TCP_ACTIVE)
                 {
-                    cancel_tcp_connect(ice, i);
-                    check_set_state(ice, c, PJ_ICE_SESS_CHECK_STATE_FAILED,
-                                    PJ_ECANCELLED);
+                    fail_waiting_check(ice, i, PJ_ECANCELLED);
                 }
             }
         }
@@ -2087,14 +2105,12 @@ static pj_bool_t on_check_complete(pj_ice_sess *ice,
 
                 if (c->state < PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS) {
 
-                    cancel_tcp_connect(ice, i);
                     LOG5((ice->obj_name,
                          "Check %s to be failed because state is %s",
                          dump_check(ice->tmp.txt, sizeof(ice->tmp.txt),
                                     &ice->clist, c),
                          check_state_name[c->state]));
-                    check_set_state(ice, c, PJ_ICE_SESS_CHECK_STATE_FAILED,
-                                    PJ_ECANCELLED);
+                    fail_waiting_check(ice, i, PJ_ECANCELLED);
 
                 } else if (c->state == PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS
                            && (PJ_ICE_CANCEL_ALL ||
@@ -2145,9 +2161,7 @@ static void on_tcp_connect_timeout(pj_ice_sess *ice)
         }
         req = (const tcp_request*)c->tdata->token;
         if (PJ_TIME_VAL_GTE(now, req->deadline)) {
-            cancel_tcp_connect(ice, i);
-            check_set_state(ice, c, PJ_ICE_SESS_CHECK_STATE_FAILED,
-                            PJ_ETIMEDOUT);
+            fail_waiting_check(ice, i, PJ_ETIMEDOUT);
             if (on_check_complete(ice, c))
                 return;
         } else if (!pending || PJ_TIME_VAL_LT(req->deadline, next)) {
@@ -2707,20 +2721,22 @@ static pj_status_t send_connectivity_check(pj_ice_sess *ice,
      * STUN session.
      */
 
-    /* Initiate STUN transaction to send the request */
-
+    /* Active opens have their own timeout. Preserve the STUN session's
+     * retransmission policy for triggered checks on accepted sockets.
+     */
     return pj_stun_session_send_msg(comp->stun_sess, msg_data, PJ_FALSE,
-                                    lcand->transport == PJ_CAND_UDP,
-				    &rcand->addr,
-				    pj_sockaddr_get_len(&rcand->addr),
-				    check->tdata);
+                                    lcand->transport != PJ_CAND_TCP_ACTIVE &&
+                                    pj_stun_session_tp_type(comp->stun_sess) ==
+                                        PJ_STUN_TP_UDP,
+                                    &rcand->addr,
+                                    pj_sockaddr_get_len(&rcand->addr),
+                                    check->tdata);
 }
 
-/* Perform check on the specified candidate pair. */
-static pj_status_t perform_check(pj_ice_sess *ice,
-                                 pj_ice_sess_checklist *clist,
-                                 unsigned check_id,
-                                 pj_bool_t nominate)
+static pj_status_t begin_check(pj_ice_sess *ice,
+                               pj_ice_sess_checklist *clist,
+                               unsigned check_id,
+                               pj_bool_t nominate)
 {
     pj_ice_sess_comp *comp;
     pj_ice_msg_data *msg_data;
@@ -2841,7 +2857,7 @@ static pj_status_t perform_check(pj_ice_sess *ice,
                                &delay, TIMER_CONNECTION_TIMEOUT,
                                ice->grp_lock);
             if (timer_status != PJ_SUCCESS) {
-                cancel_tcp_connect(ice, check_id);
+                fail_waiting_check(ice, check_id, timer_status);
                 status = timer_status;
             }
         }
@@ -2872,6 +2888,51 @@ static pj_status_t perform_check(pj_ice_sess *ice,
     return status;
 }
 
+/* A triggered check may be the only one on a passive checklist. There
+ * need not be another pacing tick to notice a synchronous send error.
+ */
+static void perform_check(pj_ice_sess *ice, pj_ice_sess_checklist *clist,
+                          unsigned id, pj_bool_t nominate)
+{
+    pj_status_t status = begin_check(ice, clist, id, nominate);
+
+    if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+        pj_ice_sess_check *check = &clist->checks[id];
+        check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_FAILED, status);
+        on_check_complete(ice, check);
+    }
+}
+
+#if PJ_HAS_TCP
+/* A retry outlives its STUN request. Key the deadline by the two stable
+ * candidates, not the position of the check in the sorted list.
+ */
+static pj_time_val *tcp_retry_time(timer_data *td,
+                                   const pj_ice_sess_check *check)
+{
+    const pj_ice_sess_cand *key[2];
+    pj_time_val *time;
+    pj_uint32_t hash = 0;
+
+    if (!td->retry_times) {
+        td->retry_times = pj_hash_create(td->ice->pool, 16);
+        if (!td->retry_times)
+            return NULL;
+    }
+    key[0] = check->lcand;
+    key[1] = check->rcand;
+    time = (pj_time_val*)pj_hash_get(td->retry_times, key, sizeof(key),
+                                     &hash);
+    if (!time) {
+        time = PJ_POOL_ZALLOC_T(td->ice->pool, pj_time_val);
+        if (time)
+            pj_hash_set(td->ice->pool, td->retry_times, key, sizeof(key),
+                        hash, time);
+    }
+    return time;
+}
+#endif
+
 /* Start periodic check for the specified checklist.
  * This callback is called by timer on every Ta
  */
@@ -2881,18 +2942,22 @@ static pj_status_t start_periodic_check(pj_timer_heap_t *th,
     timer_data *td;
     pj_ice_sess *ice;
     pj_ice_sess_checklist *clist;
-    pj_ice_sess_check *check = NULL;
-    unsigned i, check_idx = 0;
-    pj_status_t status;
+    pj_ice_sess_check *check = NULL, *retry = NULL, *frozen = NULL;
+    pj_bool_t regular_nom, delayed = PJ_FALSE;
+    pj_time_val timeout = {0, 0};
+    pj_status_t status = PJ_SUCCESS;
+    unsigned i;
+#if PJ_HAS_TCP
+    pj_time_val now = {0, 0};
+#endif
 
     td = (struct timer_data*) te->user_data;
     ice = td->ice;
     clist = td->clist;
-    pj_time_val timeout = {0, PJ_ICE_TA_VAL};
 
     pj_grp_lock_acquire(ice->grp_lock);
 
-    if (ice->is_destroying) {
+    if (ice->is_destroying || ice->is_complete) {
         pj_grp_lock_release(ice->grp_lock);
         return PJ_SUCCESS;
     }
@@ -2906,101 +2971,77 @@ static pj_status_t start_periodic_check(pj_timer_heap_t *th,
     LOG5((ice->obj_name, "Starting checklist periodic check"));
     pj_log_push_indent();
 
-    /* Find a pair to check (using STUN Binding request).
-     * - If we are nominating in regular nomination, only check the valid pair
-     *   of each component.
-     * - Otherwise, check any first/highest-prio pair in Waiting, or Frozen
-     *   if no pair is in Waiting.
-     */
-    if (ice->is_nominating && !ice->opt.aggressive) {
-        /* ICE is nominating in regular nomination, find any pair selected
-         * by start_nominated_check(), it should be in Waiting state.
-         */
-        for (i=0; i<clist->count; ++i) {
-            pj_ice_sess_check *c = &clist->checks[i];
-            if ((c->state == PJ_ICE_SESS_CHECK_STATE_WAITING ||
-                 c->state == PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY) &&
-                c->nominating)
-            {
-                check = c;
-                check_idx = i;
-                break;
-            }
-        }
-
-    } else {
-        /* Not nominating or in aggressive-nomination mode */
-
-        /* Find any pair with highest priority on Waiting state. */
-        for (i=0; i<clist->count; ++i) {
-            pj_ice_sess_check *c = &clist->checks[i];
-            if (c->state == PJ_ICE_SESS_CHECK_STATE_WAITING) {
-                check = c;
-                check_idx = i;
-                break;
-            }
-        }
-
 #if PJ_HAS_TCP
-        /* If we don't have anything in Waiting state, find any pair with
-         * highest priority in Retry state.
-         */
+    if (td->retry_times) {
+        status = pj_gettickcount(&now);
+        if (status != PJ_SUCCESS)
+            goto done;
+    }
+#endif
 
-        if (!check) {
-            for (i = 0; i < clist->count; ++i) {
-                pj_ice_sess_check *c = &clist->checks[i];
-                // Reconnect closed TURN sockets
-                if (c->state == PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY) {
-                    LOG5((ice->obj_name, "re-Starting periodic check for check %i (needs retry)", i));
-                    check = c;
-                    check_idx = i;
-
-                    timeout.msec = PJ_ICE_TCP_RECONNECTION_DELAY;
-                    timeout.sec = 0;
-                    break;
-                }
+    /* Priority order: waiting, due retry, frozen. A pacing tick for
+     * another pair must not shorten the TURN reconnection delay.
+     */
+    regular_nom = ice->is_nominating && !ice->opt.aggressive;
+    for (i=0; i<clist->count; ++i) {
+        pj_ice_sess_check *c = &clist->checks[i];
+        if (regular_nom && !c->nominating)
+            continue;
+        if (c->state == PJ_ICE_SESS_CHECK_STATE_WAITING) {
+            check = c;
+            break;
+        }
+#if PJ_HAS_TCP
+        if (!retry && c->state == PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY) {
+            const pj_time_val *due = tcp_retry_time(td, c);
+            if (!due) {
+                status = PJ_ENOMEM;
+                goto done;
+            }
+            if (PJ_TIME_VAL_GTE(now, *due)) {
+                retry = c;
+            } else if (!delayed || PJ_TIME_VAL_LT(*due, timeout)) {
+                timeout = *due;
+                delayed = PJ_TRUE;
             }
         }
 #endif
-
-        /* If we don't have anything in Waiting or Retry state, find any pair with
-         * highest priority in Frozen state.
-         */
-        if (!check) {
-            for (i=0; i<clist->count; ++i) {
-                pj_ice_sess_check *c = &clist->checks[i];
-                if (c->state == PJ_ICE_SESS_CHECK_STATE_FROZEN) {
-                    check = c;
-                    check_idx = i;
-                    break;
-                }
-            }
+        if (!regular_nom && !frozen &&
+            c->state == PJ_ICE_SESS_CHECK_STATE_FROZEN)
+        {
+            frozen = c;
         }
-
     }
 
-    /* Perform check & schedule next check for next candidate pair,
-     * unless there is no suitable candidate pair (all pairs have been checked
-     * or empty checklist).
-     */
+    if (!check)
+        check = retry ? retry : frozen;
     if (check) {
-        status = perform_check(ice, clist, check_idx, ice->is_nominating);
-        if (status != PJ_SUCCESS && status != PJ_EPENDING) {
-            check_set_state(ice, check,
-                            PJ_ICE_SESS_CHECK_STATE_FAILED, status);
-            on_check_complete(ice, check);
-        }
-    }
-    if (check && !ice->is_complete && !pj_timer_entry_running(te)) {
-        /* Schedule next check */
+        perform_check(ice, clist, (unsigned)GET_CHECK_ID(clist, check),
+                      ice->is_nominating);
+        timeout.sec = 0;
+        timeout.msec = PJ_ICE_TA_VAL;
         pj_time_val_normalize(&timeout);
-        pj_timer_heap_schedule_w_grp_lock(th, te, &timeout, PJ_TRUE,
-                                          ice->grp_lock);
+    }
+#if PJ_HAS_TCP
+    else if (delayed) {
+        PJ_TIME_VAL_SUB(timeout, now);
+    }
+#endif
+    if ((check || delayed) && !ice->is_complete &&
+        !pj_timer_entry_running(te))
+    {
+        status = pj_timer_heap_schedule_w_grp_lock(th, te, &timeout,
+                                                   PJ_TRUE, ice->grp_lock);
     }
 
+#if PJ_HAS_TCP
+done:
+#endif
+    if (status != PJ_SUCCESS)
+        on_ice_complete(ice, status);
     pj_grp_lock_release(ice->grp_lock);
     pj_log_pop_indent();
-    return PJ_SUCCESS;
+    return status;
 }
 
 /* Start sending connectivity check with USE-CANDIDATE */
@@ -3332,13 +3373,22 @@ void ice_tcp_event(pj_ice_sess *ice, unsigned comp_id, unsigned transport_id,
         may_retry_tcp(status) &&
         check->reconnect_count < PJ_ICE_TCP_MAX_RECONNECTION_COUNT)
     {
+        timer_data *td = (timer_data*)ice->clist.timer.user_data;
+        pj_time_val *due = tcp_retry_time(td, check);
+        pj_time_val delay = {0, PJ_ICE_TCP_RECONNECTION_DELAY};
+        pj_status_t rc = due ? pj_gettickcount(due) : PJ_ENOMEM;
+
+        if (rc != PJ_SUCCESS) {
+            on_ice_complete(ice, rc);
+            goto done;
+        }
+        pj_time_val_normalize(&delay);
+        PJ_TIME_VAL_ADD(*due, delay);
         ++check->reconnect_count;
         check->nominating = check->nominated;
         check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY,
                         status);
         if (!pj_timer_entry_running(&ice->clist.timer)) {
-            pj_time_val delay = {0, PJ_ICE_TCP_RECONNECTION_DELAY};
-            pj_time_val_normalize(&delay);
             status = pj_timer_heap_schedule_w_grp_lock(
                          ice->stun_cfg.timer_heap, &ice->clist.timer,
                          &delay, PJ_TRUE, ice->grp_lock);

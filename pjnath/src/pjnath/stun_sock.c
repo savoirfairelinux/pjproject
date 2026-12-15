@@ -1548,7 +1548,8 @@ done:
 }
 
 pj_status_t ice_tcp_close(pj_stun_sock *sock, const pj_sockaddr *base,
-                          const pj_sockaddr *peer, pj_bool_t keep)
+                          const pj_sockaddr *peer, const pj_uint8_t *tsx_id,
+                          pj_bool_t keep)
 {
     int i;
     pj_status_t status = keep ? PJ_SUCCESS : PJ_ENOTFOUND;
@@ -1558,6 +1559,11 @@ pj_status_t ice_tcp_close(pj_stun_sock *sock, const pj_sockaddr *base,
         sock->no_new_socket = PJ_TRUE;
     for (i=0; i<=sock->outgoing_nb; ++i) {
         outgoing_sock *os = &sock->outgoing_socks[i];
+        if (tsx_id && (os->connected || !os->path ||
+            pj_memcmp(os->path->tsx_id, tsx_id, sizeof(os->path->tsx_id))))
+        {
+            continue;
+        }
         if (os->sock && matches_path(os, base, peer) != keep) {
             close_outgoing(os);
             status = PJ_SUCCESS;
@@ -1581,13 +1587,13 @@ pj_status_t ice_tcp_close(pj_stun_sock *sock, const pj_sockaddr *base,
 PJ_DEF(pj_status_t) pj_stun_sock_close(pj_stun_sock *sock,
                                        const pj_sockaddr_t *peer)
 {
-    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, PJ_FALSE);
+    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, NULL, PJ_FALSE);
 }
 
 PJ_DEF(pj_status_t) pj_stun_sock_close_all_except(pj_stun_sock *sock,
                                                  const pj_sockaddr_t *peer)
 {
-    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, PJ_TRUE);
+    return ice_tcp_close(sock, NULL, (const pj_sockaddr*)peer, NULL, PJ_TRUE);
 }
 
 static pj_bool_t on_connect_complete(pj_activesock_t *asock, pj_status_t status)

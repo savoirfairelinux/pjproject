@@ -2192,6 +2192,10 @@ static int tcp_mapping_run(unsigned transports)
     pj_ice_strans_cfg cfg;
     pj_ice_strans_cb cb;
     pj_ice_strans *ice = NULL;
+    pj_ice_sess_cb sess_cb;
+    pj_ice_sess *agent = NULL;
+    pj_ice_sess_cand remote[2];
+    pj_str_t ufrag = pj_str((char*)"remote");
     pj_str_t local = pj_str((char*)"127.0.0.1");
     pj_str_t mapped = pj_str((char*)"192.0.2.1");
     pj_stun_sock_cfg *map;
@@ -2231,27 +2235,64 @@ static int tcp_mapping_run(unsigned transports)
     {
         rc = -13; goto done;
     }
+    pj_bzero(&sess_cb, sizeof(sess_cb));
+    sess_cb.on_tx_pkt = &wvp_on_tx_pkt;
+    sess_cb.on_rx_data = &wvp_on_rx_data;
+    if (pj_ice_sess_create(&cfg.stun_cfg, "pairs",
+                           PJ_ICE_SESS_ROLE_CONTROLLING, comp_cnt, &sess_cb,
+                           NULL, NULL, NULL, &agent))
+    {
+        rc = -16; goto done;
+    }
     for (i=0; i<map->user_mapping_cnt; ++i) {
         pj_ice_sess_cand c[PJ_ICE_ST_MAX_CAND];
-        unsigned j, count = PJ_ARRAY_SIZE(c);
+        pj_sockaddr addr = map->user_mapping[i].local_addr;
+        unsigned j, id, count = PJ_ARRAY_SIZE(c);
+        pj_bool_t found = PJ_FALSE;
 
         if (pj_ice_strans_enum_cands(ice, i+1, &count, c)) {
             rc = -14; goto done;
         }
         for (j=0; j<count; ++j) {
+            if (pj_ice_sess_add_cand(agent, i+1, c[j].transport_id,
+                                     c[j].type, c[j].local_pref,
+                                     &c[j].foundation, &c[j].addr,
+                                     &c[j].base_addr, &c[j].rel_addr,
+                                     pj_sockaddr_get_len(&c[j].addr), &id,
+                                     c[j].transport))
+            {
+                rc = -17; goto done;
+            }
             if (c[j].type == PJ_ICE_CAND_TYPE_SRFLX &&
                 c[j].transport == PJ_CAND_TCP_ACTIVE &&
                 !pj_sockaddr_cmp(&c[j].addr,
                                  &map->user_mapping[i].mapped_addr))
             {
-                break;
+                found = PJ_TRUE;
             }
         }
-        if (j == count) {
+        if (!found || pj_sockaddr_set_port(&addr, (pj_uint16_t)(34560+i))) {
             rc = -15; goto done;
         }
+        wvp_init_rcand(&remote[i], &addr);
+        remote[i].comp_id = (pj_uint8_t)(i+1);
+        remote[i].transport = PJ_CAND_TCP_PASSIVE;
     }
+    if (pj_ice_sess_create_check_list(agent, &ufrag, &agent->rx_pass,
+                                       comp_cnt, remote))
+    {
+        rc = -18; goto done;
+    }
+    for (i=0; i<agent->clist.count; ++i) {
+        const pj_ice_sess_check *c = &agent->clist.checks[i];
+        if (c->lcand->comp_id != c->rcand->comp_id) {
+            rc = -19; goto done;
+        }
+    }
+    if (agent->clist.count != comp_cnt)
+        rc = -20;
 done:
+    if (agent) pj_ice_sess_destroy(agent);
     if (ice) pj_ice_strans_destroy(ice);
     destroy_stun_config(&app);
     return rc;
@@ -2328,7 +2369,7 @@ static pj_status_t tcp_pending(pj_ice_sess *ice, unsigned id)
 /* A passive listener must accept checks before or after the SDP answer.
  * Without a caller it must eventually fail, not wait indefinitely.
  */
-static int passive_tcp_run(pj_bool_t early)
+static int passive_tcp_run(pj_bool_t early, pj_bool_t fail_trigger)
 {
     app_sess_t app;
     struct wvp_test t;
@@ -2342,6 +2383,7 @@ static int passive_tcp_run(pj_bool_t early)
     pj_bzero(&t, sizeof(t));
     pj_bzero(&a, sizeof(a));
     pj_bzero(&b, sizeof(b));
+    app.stun_cfg.rto_msec = 50;
     t.stun_cfg = &app.stun_cfg;
     t.pool = app.pool;
     pj_list_init(&t.txq);
@@ -2398,8 +2440,35 @@ static int passive_tcp_run(pj_bool_t early)
     if (!early && b.ice->is_complete) {
         rc = -16; goto done;
     }
+    if (early) {
+        /* Delay delivery of the passive check past its first STUN RTO. */
+        unsigned count = pj_list_size(&t.txq);
+        for (i=0; i<50 && pj_list_size(&t.txq)==count; ++i) {
+            pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+            pj_thread_sleep(5);
+        }
+        if (!count || pj_list_size(&t.txq) == count) {
+            rc = -18; goto done;
+        }
+    } else if (fail_trigger) {
+        /* A late incoming check creates a pair, but its socket has closed. */
+        t.bogon = a.addr;
+        if (pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 1,
+                                           b.ice->lcand) ||
+            pj_ice_sess_start_check(a.ice))
+        {
+            rc = -19; goto done;
+        }
+        pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+        ice_sess_on_peer_connection(a.ice, WVP_TP_ID, PJ_SUCCESS, &b.addr);
+    }
     for (i=0; i<200 && !b.completed; ++i)
         wvp_poll(&t, 5);
+    if (fail_trigger && (b.ice->clist.count != 1 ||
+        b.ice->clist.checks[0].state != PJ_ICE_SESS_CHECK_STATE_FAILED))
+    {
+        rc = -20; goto done;
+    }
     if (t.shim_err || !b.completed ||
         (early && (b.status != PJ_SUCCESS ||
                    !b.ice->comp[0].nominated_check)) ||
@@ -2416,8 +2485,13 @@ done:
 
 int ice_passive_tcp_test(void)
 {
-    int rc = passive_tcp_run(PJ_TRUE);
-    return rc ? rc : passive_tcp_run(PJ_FALSE);
+    int rc = passive_tcp_run(PJ_TRUE, PJ_FALSE);
+    return rc ? rc : passive_tcp_run(PJ_FALSE, PJ_FALSE);
+}
+
+int ice_tcp_failed_trigger_test(void)
+{
+    return passive_tcp_run(PJ_FALSE, PJ_TRUE);
 }
 
 static pj_status_t tcp_record_close(pj_ice_sess *ice, unsigned id)
@@ -2425,8 +2499,13 @@ static pj_status_t tcp_record_close(pj_ice_sess *ice, unsigned id)
     struct wvp_sess *s = (struct wvp_sess*)ice->user_data;
     struct wvp_test *t = s->test;
 
-    if (pj_sockaddr_cmp(&ice->clist.checks[id].rcand->addr, &t->bogon))
+    const pj_ice_sess_check *c = &ice->clist.checks[id];
+
+    if (!c->tdata || c->state != PJ_ICE_SESS_CHECK_STATE_FAILED ||
+        pj_sockaddr_cmp(&c->rcand->addr, &t->bogon))
+    {
         t->shim_err = PJ_TRUE;
+    }
     ++t->tcp_closes;
     return PJ_SUCCESS;
 }
@@ -2526,7 +2605,7 @@ int ice_tcp_connect_test(void)
     app_sess_t app;
     struct wvp_test t;
     struct wvp_sess a, b;
-    pj_ice_sess_cand remote;
+    pj_ice_sess_cand remote[2];
     pj_ice_sess_check *first, *second;
     pj_str_t ip = pj_str((char*)"127.0.0.2");
     pj_str_t fnd = pj_str((char*)"Hsecond");
@@ -2568,10 +2647,12 @@ int ice_tcp_connect_test(void)
     if (pj_sockaddr_init(pj_AF_INET(), &b.addr, &ip, 34512)) {
         rc = -12; goto done;
     }
-    wvp_init_rcand(&remote, &b.addr);
-    remote.transport = PJ_CAND_TCP_PASSIVE;
-    remote.type = PJ_ICE_CAND_TYPE_RELAYED;
-    if (pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 1, &remote)
+    wvp_init_rcand(&remote[0], &b.addr);
+    remote[0].transport = PJ_CAND_TCP_PASSIVE;
+    remote[0].type = PJ_ICE_CAND_TYPE_RELAYED;
+    remote[1] = remote[0];
+    remote[1].foundation = pj_str((char*)"Rduplicate");
+    if (pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 2, remote)
         || a.ice->clist.count != 2 || pj_ice_sess_start_check(a.ice))
     {
         rc = -13; goto done;
@@ -2632,6 +2713,74 @@ int ice_tcp_connect_test(void)
         first->reconnect_count != 1)
     {
         rc = -18;
+    }
+done:
+    if (a.ice) pj_ice_sess_destroy(a.ice);
+    destroy_stun_config(&app);
+    return rc;
+}
+
+/* A refusal during nomination can arrive before the next pacing tick. */
+int ice_tcp_retry_test(void)
+{
+    app_sess_t app;
+    struct wvp_test t;
+    struct wvp_sess a;
+    pj_ice_sess_cand remote;
+    pj_ice_sess_check *check;
+    pj_str_t ufrag = pj_str((char*)"remote");
+    pj_time_val start, elapsed;
+    unsigned i;
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -10;
+    pj_bzero(&t, sizeof(t));
+    pj_bzero(&a, sizeof(a));
+    t.pool = app.pool;
+    t.stun_cfg = &app.stun_cfg;
+    t.caller = &a;
+    pj_list_init(&t.txq);
+    a.transport = PJ_CAND_TCP_ACTIVE;
+    if (wvp_create_sess(&t, &a, "retry", PJ_ICE_SESS_ROLE_CONTROLLING,
+                        9, -2))
+    {
+        rc = -11; goto done;
+    }
+    a.ice->opt.aggressive = PJ_FALSE;
+    a.ice->cb.wait_tcp_connection = &tcp_pending;
+    a.ice->cb.reconnect_tcp_connection = &tcp_pending;
+    wvp_init_rcand(&remote, &a.addr);
+    remote.type = PJ_ICE_CAND_TYPE_RELAYED;
+    remote.transport = PJ_CAND_TCP_PASSIVE;
+    if (pj_sockaddr_set_port(&remote.addr, 34562) ||
+        pj_ice_sess_create_check_list(a.ice, &ufrag, &a.pass, 1, &remote) ||
+        pj_ice_sess_start_check(a.ice))
+    {
+        rc = -12; goto done;
+    }
+    check = &a.ice->clist.checks[0];
+    a.ice->is_nominating = check->nominating = PJ_TRUE;
+    pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+    if (!check->nominated || !check->tdata || pj_gettickcount(&start)) {
+        rc = -13; goto done;
+    }
+    ice_sess_on_peer_reset_connection(a.ice, WVP_TP_ID, &remote.addr);
+    for (i=0; i<400 && check->state == PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY;
+         ++i)
+    {
+        pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+        pj_thread_sleep(5);
+    }
+    if (pj_gettickcount(&elapsed)) {
+        rc = -14; goto done;
+    }
+    PJ_TIME_VAL_SUB(elapsed, start);
+    if (check->state != PJ_ICE_SESS_CHECK_STATE_PENDING ||
+        check->reconnect_count != 1 || !check->nominated ||
+        PJ_TIME_VAL_MSEC(elapsed) < PJ_ICE_TCP_RECONNECTION_DELAY)
+    {
+        rc = -15;
     }
 done:
     if (a.ice) pj_ice_sess_destroy(a.ice);
