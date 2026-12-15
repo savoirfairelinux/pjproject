@@ -17,6 +17,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 #include <pjnath/ice_strans.h>
+#include "ice_tcp.h"
 #include <pjnath/errno.h>
 #include <pj/addr_resolv.h>
 #include <pj/array.h>
@@ -2683,176 +2684,75 @@ static void check_pending_send(pj_ice_strans *ice_st)
     }
 }
 
-static void on_peer_connection(pj_stun_session* sess,
-                               pj_status_t status,
-                               pj_sockaddr_t* remote_addr)
-{
-
-    pj_stun_sock       *stun_sock;
-    sock_user_data     *data;
-    pj_ice_strans_comp *comp;
-    pj_ice_strans      *ice_st;
-
-    stun_sock = (pj_stun_sock *)pj_stun_session_get_user_data(sess);
-    /* We have disassociated ourselves from the STUN session */
-    if (!stun_sock)
-        return;
-
-    data = (sock_user_data *)pj_stun_sock_get_user_data(stun_sock);
-    /* We have disassociated ourselves from the STUN socket */
-    if (!data)
-        return;
-
-    comp   = data->comp;
-    ice_st = comp->ice_st;
-
-    /* Incorrect ICE */
-    if (!ice_st || !ice_st->ice)
-        return;
-
-    pj_grp_lock_add_ref(ice_st->grp_lock);
-    ice_sess_on_peer_connection(ice_st->ice,
-                                data->transport_id, status, remote_addr);
-    pj_grp_lock_dec_ref(ice_st->grp_lock);
-}
-
-static void on_peer_reset_connection(pj_stun_session* sess,
-                                     pj_sockaddr_t* remote_addr)
-{
-    pj_stun_sock       *stun_sock;
-    sock_user_data     *data;
-    pj_ice_strans_comp *comp;
-    pj_ice_strans      *ice_st;
-
-    stun_sock = (pj_stun_sock *)pj_stun_session_get_user_data(sess);
-    /* We have disassociated ourselves from the STUN session */
-    if (!stun_sock)
-        return;
-
-    data = (sock_user_data *)pj_stun_sock_get_user_data(stun_sock);
-    /* We have disassociated ourselves from the STUN socket */
-    if (!data)
-        return;
-
-    comp   = data->comp;
-    ice_st = comp->ice_st;
-
-    /* Incorrect ICE */
-    if (!ice_st || !ice_st->ice)
-        return;
-
-    pj_grp_lock_add_ref(ice_st->grp_lock);
-
-    ice_sess_on_peer_reset_connection(ice_st->ice,
-                                      data->transport_id, remote_addr);
-    pj_grp_lock_dec_ref(ice_st->grp_lock);
-}
-
 #if PJ_HAS_TCP
-static pj_status_t ice_wait_tcp_connection(pj_ice_sess *ice,
-                                           unsigned check_id)
+static void tcp_notify(pj_stun_sock *sock, pj_status_t status,
+                       const pj_sockaddr *peer, const pj_uint8_t *tsx_id,
+                       pj_bool_t reset)
 {
-    pj_ice_sess_check      *check   = &ice->clist.checks[check_id];
-    const pj_ice_sess_cand *lcand   = check->lcand;
-    const pj_ice_sess_cand *rcand   = check->rcand;
-    pj_ice_strans          *ice_st  = (pj_ice_strans *)ice->user_data;
-    pj_ice_strans_comp     *st_comp = ice_st->comp[lcand->comp_id - 1];
+    sock_user_data *data = (sock_user_data*)pj_stun_sock_get_user_data(sock);
+    pj_ice_strans *st;
 
-    int idx = -1;
-    for (int i=0; i<ice_st->cfg.stun_tp_cnt; ++i)
-        if (ice_st->cfg.stun_tp[i].af == rcand->addr.addr.sa_family) {
-            idx = i;
-            break;
-        }
-
-    if (idx == -1) {
-        PJ_LOG(4, (ice_st->obj_name, "Comp %d: No STUN sock found.",
-                   st_comp->comp_id));
-        return PJ_EINVAL;
+    if (!data || !data->comp)
+        return;
+    st = data->comp->ice_st;
+    if (st && st->ice) {
+        pj_grp_lock_add_ref(st->grp_lock);
+        ice_tcp_event(st->ice, data->comp->comp_id, data->transport_id,
+                      status, peer, tsx_id, reset);
+        pj_grp_lock_dec_ref(st->grp_lock);
     }
-    if (st_comp->stun[idx].sock) {
-        pj_stun_session *sess = pj_stun_sock_get_session(st_comp->stun[idx].sock);
-        if (!sess) {
-            PJ_LOG(4, (ice_st->obj_name, "Comp %d: No STUN session.",
-                       st_comp->comp_id));
-            return PJ_EINVAL;
-        }
-        pj_stun_session_callback(sess)->on_peer_connection =
-            &on_peer_connection;
-        pj_stun_session_callback(sess)->on_peer_reset_connection =
-            &on_peer_reset_connection;
-
-        return pj_stun_sock_connect_active(st_comp->stun[idx].sock,
-                                           &rcand->addr,
-                                           rcand->addr.addr.sa_family);
-    }
-
-    return PJ_EINVAL;
 }
 
-static pj_status_t ice_reconnect_tcp_connection(pj_ice_sess *ice,
-                                                unsigned check_id)
+static pj_stun_sock *tcp_check_sock(pj_ice_sess *ice,
+                                    const pj_ice_sess_cand *local)
 {
-    pj_ice_sess_check      *check   = &ice->clist.checks[check_id];
-    const pj_ice_sess_cand *lcand   = check->lcand;
-    const pj_ice_sess_cand *rcand   = check->rcand;
-    pj_ice_strans          *ice_st  = (pj_ice_strans *)ice->user_data;
-    pj_ice_strans_comp     *st_comp = ice_st->comp[lcand->comp_id - 1];
+    pj_ice_strans *st = (pj_ice_strans*)ice->user_data;
+    unsigned idx = GET_TP_IDX(local->transport_id);
 
-    int idx = -1;
-    for (int i=0; i<ice_st->cfg.stun_tp_cnt; ++i)
-        if (ice_st->cfg.stun_tp[i].af == rcand->addr.addr.sa_family) {
-            idx = i;
-            break;
-        }
-
-    if (idx == -1) {
-        PJ_LOG(4, (ice_st->obj_name, "Comp %d: No STUN sock found.",
-                   st_comp->comp_id));
-        return PJ_EINVAL;
+    if (GET_TP_TYPE(local->transport_id) != TP_STUN ||
+        idx >= st->cfg.stun_tp_cnt || !local->comp_id ||
+        local->comp_id > st->comp_cnt)
+    {
+        return NULL;
     }
-
-    if (st_comp->stun[idx].sock) {
-        pj_stun_session *sess = pj_stun_sock_get_session(st_comp->stun[idx].sock);
-        if (!sess) {
-            PJ_LOG(4, (ice_st->obj_name, "Comp %d: No STUN session.",
-                       st_comp->comp_id));
-            return PJ_EINVAL;
-        }
-        pj_stun_session_callback(sess)->on_peer_connection =
-            &on_peer_connection;
-        pj_stun_session_callback(sess)->on_peer_reset_connection =
-            &on_peer_reset_connection;
-        return pj_stun_sock_reconnect_active(st_comp->stun[idx].sock,
-                                             &rcand->addr,
-                                             rcand->addr.addr.sa_family);
-    }
-
-    return PJ_EINVAL;
+    return st->comp[local->comp_id-1]->stun[idx].sock;
 }
 
-static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice,
-                                            unsigned check_id)
+static pj_status_t open_tcp_check(pj_ice_sess *ice, unsigned id,
+                                  pj_bool_t retry)
 {
-    pj_ice_sess_check      *check   = &ice->clist.checks[check_id];
-    const pj_ice_sess_cand *lcand   = check->lcand;
-    const pj_ice_sess_cand *rcand   = check->rcand;
-    pj_ice_strans          *ice_st  = (pj_ice_strans *)ice->user_data;
-    pj_ice_strans_comp     *st_comp = ice_st->comp[lcand->comp_id - 1];
+    const pj_ice_sess_check *check = &ice->clist.checks[id];
+    pj_stun_sock *sock = tcp_check_sock(ice, check->lcand);
+    ice_tcp_path path;
 
-    int idx = -1;
-    for (int i=0; i<ice_st->cfg.stun_tp_cnt; ++i)
-        if (ice_st->cfg.stun_tp[i].af == rcand->addr.addr.sa_family) {
-            idx = i;
-            break;
-        }
+    if (!sock || !check->tdata)
+        return PJ_EINVALIDOP;
+    pj_sockaddr_cp(&path.base, &check->lcand->base_addr);
+    pj_memcpy(path.tsx_id, check->tdata->msg->hdr.tsx_id,
+              sizeof(path.tsx_id));
+    path.notify = &tcp_notify;
+    return ice_tcp_connect(sock, &path, &check->rcand->addr, retry);
+}
 
-    if (idx != -1 && st_comp->stun[idx].sock) {
-        const pj_ice_sess_cand *rcand = check->rcand;
-        return pj_stun_sock_close(st_comp->stun[idx].sock, &rcand->addr);
-    }
+static pj_status_t ice_wait_tcp_connection(pj_ice_sess *ice, unsigned id)
+{
+    return open_tcp_check(ice, id, PJ_FALSE);
+}
 
-    return PJ_EINVAL;
+static pj_status_t ice_reconnect_tcp_connection(pj_ice_sess *ice, unsigned id)
+{
+    return open_tcp_check(ice, id, PJ_TRUE);
+}
+
+static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice, unsigned id)
+{
+    const pj_ice_sess_check *check = &ice->clist.checks[id];
+    pj_stun_sock *sock = tcp_check_sock(ice, check->lcand);
+
+    if (!sock)
+        return PJ_EINVALIDOP;
+    return ice_tcp_close(sock, &check->lcand->base_addr,
+                         &check->rcand->addr, PJ_FALSE);
 }
 
 static pj_status_t ice_close_remaining_tcp(pj_ice_sess *ice)
@@ -2884,8 +2784,12 @@ static pj_status_t ice_close_remaining_tcp(pj_ice_sess *ice)
             if (ice_st->cfg.stun_tp[j].af != valid_check->rcand->addr.addr.sa_family) {
                 st_comp->stun[j].sock = NULL;
                 pj_stun_sock_destroy(sock);
-            } else {
-                pj_stun_sock_close_all_except(sock, &valid_check->rcand->addr);
+            } else if (ice_st->cfg.stun_tp[j].conn_type == PJ_STUN_TP_TCP) {
+                pj_bool_t selected = valid_check->lcand->transport_id ==
+                                     CREATE_TP_ID(TP_STUN, j);
+                ice_tcp_close(sock, &valid_check->lcand->base_addr,
+                              selected ? &valid_check->rcand->addr : NULL,
+                              PJ_TRUE);
             }
         }
 	}
