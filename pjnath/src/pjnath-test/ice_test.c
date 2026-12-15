@@ -1777,6 +1777,7 @@ struct wvp_test
     struct wvp_pkt   txq;       /* List head of queued packets.         */
     pj_sockaddr      bogon;     /* "Unreachable" address (sends fail).  */
     pj_bool_t        shim_err;  /* Set if shim hit an unexpected packet.*/
+    unsigned         tcp_closes;
     struct wvp_sess *caller;
     struct wvp_sess *callee;
 };
@@ -2286,6 +2287,104 @@ int ice_passive_tcp_test(void)
     return rc ? rc : passive_tcp_run(PJ_FALSE);
 }
 
+static pj_status_t tcp_record_close(pj_ice_sess *ice, unsigned id)
+{
+    struct wvp_sess *s = (struct wvp_sess*)ice->user_data;
+    struct wvp_test *t = s->test;
+
+    if (pj_sockaddr_cmp(&ice->clist.checks[id].rcand->addr, &t->bogon))
+        t->shim_err = PJ_TRUE;
+    ++t->tcp_closes;
+    return PJ_SUCCESS;
+}
+
+/* The backup socket is still connecting when nomination succeeds or
+ * fails. Neither outcome may leave its unsent STUN request behind.
+ */
+static int tcp_completion_run(pj_bool_t fail_nomination)
+{
+    app_sess_t app;
+    struct wvp_test t;
+    struct wvp_sess a, b;
+    pj_ice_sess_cand remote[2];
+    pj_ice_sess_check *chosen, *backup;
+    unsigned i;
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -30;
+    pj_bzero(&t, sizeof(t));
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+    t.stun_cfg = &app.stun_cfg;
+    t.pool = app.pool;
+    pj_list_init(&t.txq);
+    t.caller = &a;
+    t.callee = &b;
+    a.transport = PJ_CAND_TCP_ACTIVE;
+    b.transport = PJ_CAND_TCP_PASSIVE;
+    if (wvp_create_sess(&t, &a, "caller", PJ_ICE_SESS_ROLE_CONTROLLING,
+                        34510, -2) ||
+        wvp_create_sess(&t, &b, "peer", PJ_ICE_SESS_ROLE_CONTROLLED,
+                        34511, -2))
+    {
+        rc = -31; goto done;
+    }
+    a.ice->opt.aggressive = b.ice->opt.aggressive = PJ_FALSE;
+    a.ice->opt.nominated_check_delay = 0;
+    a.ice->cb.wait_tcp_connection = &tcp_pending;
+    a.ice->cb.close_tcp_connection = &tcp_record_close;
+    remote[0] = remote[1] = b.ice->lcand[0];
+    --remote[1].prio;
+    if (pj_sockaddr_set_port(&remote[1].addr, 34512) ||
+        pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 2, remote) ||
+        a.ice->clist.count != 2 || pj_ice_sess_start_check(a.ice))
+    {
+        rc = -32; goto done;
+    }
+    t.bogon = remote[1].addr;
+    chosen = &a.ice->clist.checks[0];
+    backup = &a.ice->clist.checks[1];
+    for (i=0; i<200 && !backup->tdata; ++i)
+        wvp_poll(&t, 5);
+    if (!chosen->tdata || !backup->tdata ||
+        backup->state != PJ_ICE_SESS_CHECK_STATE_PENDING)
+    {
+        rc = -33; goto done;
+    }
+    ice_sess_on_peer_connection(a.ice, WVP_TP_ID, PJ_SUCCESS, &b.addr);
+    for (i=0; i<200 && !chosen->nominated; ++i)
+        wvp_poll(&t, 5);
+    if (!chosen->nominated ||
+        chosen->state != PJ_ICE_SESS_CHECK_STATE_PENDING)
+    {
+        rc = -34; goto done;
+    }
+    ice_sess_on_peer_connection(a.ice, WVP_TP_ID,
+                                fail_nomination ? PJ_ETIMEDOUT : PJ_SUCCESS,
+                                &b.addr);
+    for (i=0; i<200 && !a.completed; ++i)
+        wvp_poll(&t, 5);
+    if (!a.completed ||
+        a.status != (fail_nomination ? PJNATH_EICEFAILED : PJ_SUCCESS))
+    {
+        rc = -35; goto done;
+    }
+    if (backup->tdata || backup->state != PJ_ICE_SESS_CHECK_STATE_FAILED ||
+        t.tcp_closes != 1 || pj_timer_entry_running(&a.ice->timer_connect))
+    {
+        rc = fail_nomination ? -36 : -37; goto done;
+    }
+    ice_sess_on_peer_connection(a.ice, WVP_TP_ID, PJ_SUCCESS, &t.bogon);
+    if (t.shim_err || t.tcp_closes != 1 || !pj_list_empty(&t.txq))
+        rc = -38;
+done:
+    if (a.ice) pj_ice_sess_destroy(a.ice);
+    if (b.ice) pj_ice_sess_destroy(b.ice);
+    destroy_stun_config(&app);
+    return rc;
+}
+
 /* Both paths target the same peer. Completing transport 2 must not
  * advance transport 1, even if its check is first in the checklist.
  */
@@ -2300,7 +2399,12 @@ int ice_tcp_connect_test(void)
     pj_str_t fnd = pj_str((char*)"Hsecond");
     pj_sockaddr local;
     unsigned i, id;
-    int rc = 0;
+    int rc = tcp_completion_run(PJ_FALSE);
+
+    if (!rc)
+        rc = tcp_completion_run(PJ_TRUE);
+    if (rc)
+        return rc;
 
     if (create_stun_config(&app) != PJ_SUCCESS)
         return -10;
@@ -2325,6 +2429,7 @@ int ice_tcp_connect_test(void)
     }
     a.ice->opt.aggressive = PJ_FALSE;
     a.ice->cb.wait_tcp_connection = &tcp_pending;
+    a.ice->cb.reconnect_tcp_connection = &tcp_pending;
     b.ufrag = pj_str((char*)"remote");
     b.pass = a.pass;
     if (pj_sockaddr_init(pj_AF_INET(), &b.addr, &ip, 34512)) {
@@ -2332,6 +2437,7 @@ int ice_tcp_connect_test(void)
     }
     wvp_init_rcand(&remote, &b.addr);
     remote.transport = PJ_CAND_TCP_PASSIVE;
+    remote.type = PJ_ICE_CAND_TYPE_RELAYED;
     if (pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 1, &remote)
         || a.ice->clist.count != 2 || pj_ice_sess_start_check(a.ice))
     {
@@ -2350,6 +2456,16 @@ int ice_tcp_connect_test(void)
     {
         rc = -14; goto done;
     }
+    /* No checks left to pace. Only the connection timer should remain. */
+    for (i=0; i<200 && pj_timer_entry_running(&a.ice->clist.timer); ++i) {
+        pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+        pj_thread_sleep(5);
+    }
+    if (pj_timer_entry_running(&a.ice->clist.timer) ||
+        !pj_timer_entry_running(&a.ice->timer_connect))
+    {
+        rc = -17; goto done;
+    }
     /* A late completion of a replaced transaction has no authority over
      * the new check, even when the remote endpoint and transport match.
      */
@@ -2367,7 +2483,21 @@ int ice_tcp_connect_test(void)
         pj_list_empty(&t.txq) ||
         t.txq.next->transport_id != second->lcand->transport_id)
     {
-        rc = -15;
+        rc = -15; goto done;
+    }
+    /* A late TURN reset must restart a stopped checklist. */
+    ice_sess_on_peer_reset_connection(a.ice, first->lcand->transport_id,
+                                      &b.addr);
+    for (i=0; i<400 && first->state == PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY;
+         ++i)
+    {
+        pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+        pj_thread_sleep(5);
+    }
+    if (first->state != PJ_ICE_SESS_CHECK_STATE_PENDING ||
+        first->reconnect_count != 1)
+    {
+        rc = -18;
     }
 done:
     if (a.ice) pj_ice_sess_destroy(a.ice);
