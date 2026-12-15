@@ -17,8 +17,10 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 #include <pjnath/ice_session.h>
+#include "ice_tcp.h"
 #include <pjnath/stun_session.h>
 #include <pj/addr_resolv.h>
+#include <pj/compat/socket.h>
 #include <pj/array.h>
 #include <pj/assert.h>
 #include <pj/guid.h>
@@ -2670,8 +2672,7 @@ static pj_status_t send_connectivity_check(pj_ice_sess *ice,
     /* Initiate STUN transaction to send the request */
 
     return pj_stun_session_send_msg(comp->stun_sess, msg_data, PJ_FALSE,
-				    pj_stun_session_tp_type(comp->stun_sess)==
-				    PJ_STUN_TP_UDP,
+                                    lcand->transport == PJ_CAND_UDP,
 				    &rcand->addr,
 				    pj_sockaddr_get_len(&rcand->addr),
 				    check->tdata);
@@ -2727,6 +2728,7 @@ static pj_status_t perform_check(pj_ice_sess *ice,
     msg_data->data.req.ckid = check_id;
     msg_data->data.req.lcand = check->lcand;
     msg_data->data.req.rcand = check->rcand;
+    check->tdata->token = msg_data;
 
     /* Add PRIORITY */
 #if PJNATH_ICE_PRIO_STD
@@ -2764,32 +2766,29 @@ static pj_status_t perform_check(pj_ice_sess *ice,
 #if PJ_HAS_TCP
     switch (lcand->transport) {
     case PJ_CAND_TCP_ACTIVE:
-        switch (check->state) {
-        case PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY:
-            status = (*ice->cb.reconnect_tcp_connection)(ice,check_id);
-            break;
-        default:
+        {
+            pj_bool_t retry = check->state ==
+                              PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY;
+            pj_time_val delay = {0, PJ_ICE_TCP_CONNECTION_TIMEOUT};
+
+            /* Reusing a connection may complete the operation inline. */
+            check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_PENDING,
+                            PJ_EPENDING);
+            status = retry ? (*ice->cb.reconnect_tcp_connection)(ice, check_id)
+                           : (*ice->cb.wait_tcp_connection)(ice, check_id);
+            if (check->state != PJ_ICE_SESS_CHECK_STATE_PENDING) {
+                pj_log_pop_indent();
+                return PJ_SUCCESS;
+            }
+            if (status != PJ_EPENDING)
+                break;
             pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap,
                                            &ice->timer_connect, TIMER_NONE);
-            status = (*ice->cb.wait_tcp_connection)(ice, check_id);
-            if (ice->timer_connect.id != TIMER_NONE) {
-                pj_assert(!"Not expected any timer active");
-            } else {
-                LOG5((ice->obj_name,
-                    "Scheduling connection time-out for check %s",
-                    dump_check(ice->tmp.txt, sizeof(ice->tmp.txt), clist, check)));
-
-                pj_time_val delay = {
-                    .sec  = 0,
-                    .msec = PJ_ICE_TCP_CONNECTION_TIMEOUT,
-                };
-                pj_time_val_normalize(&delay);
-                pj_timer_heap_schedule_w_grp_lock(ice->stun_cfg.timer_heap,
-                                                  &ice->timer_connect, &delay,
-                                                  TIMER_CONNECTION_TIMEOUT,
-                                                  ice->grp_lock);
-            }
-            break;
+            pj_time_val_normalize(&delay);
+            pj_timer_heap_schedule_w_grp_lock(ice->stun_cfg.timer_heap,
+                                              &ice->timer_connect, &delay,
+                                              TIMER_CONNECTION_TIMEOUT,
+                                              ice->grp_lock);
         }
         break;
     case PJ_CAND_TCP_PASSIVE:
@@ -2809,6 +2808,8 @@ static pj_status_t perform_check(pj_ice_sess *ice,
     } else if (status == PJ_EPENDING) {
 	check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_PENDING, status);
     } else {
+        if (lcand->transport == PJ_CAND_TCP_ACTIVE && check->tdata)
+            pj_stun_msg_destroy_tdata(comp->stun_sess, check->tdata);
 	check->tdata = NULL;
 	pjnath_perror(ice->obj_name, "Error sending STUN request (perform check)", status);
     }
@@ -3215,219 +3216,103 @@ static pj_status_t on_stun_send_msg(pj_stun_session *sess,
     return status;
 }
 
-static pj_ice_sess_check* get_current_check_at_state(pj_ice_sess *ice,
-                                                     pj_sockaddr_t *remote_addr,
-                                                     pj_ice_sess_check_state state,
-                                                     int *current_check)
+#if PJ_HAS_TCP
+static pj_bool_t may_retry_tcp(pj_status_t status)
 {
-    if (!ice || !remote_addr)
-        return NULL;
-    // NOTE: Multiple checks can have the same remote, we only take care of the first
-    // First, check if the TCP is really connected. If not, abort
-    pj_ice_sess_check *check = NULL;
-    for (int i = 0; i < ice->clist.count; ++i) {
-        // Find related check
-        pj_ice_sess_check *c = &ice->clist.checks[i];
-        /* Host candidate not found this this srflx! */
-        if (pj_sockaddr_cmp(remote_addr, &c->rcand->addr) == 0) {
-            if (c->tdata == NULL || c->state != state)
-                continue;
-            /* Match */
-            check = c;
-            if (current_check) *current_check = i;
-            break;
-        }
-    }
-    return check;
+    if (status == PJ_STATUS_FROM_OS(OSERR_ECONNRESET))
+        return PJ_TRUE;
+#ifdef WSAECONNREFUSED
+    return status == PJ_STATUS_FROM_OS(WSAECONNREFUSED);
+#else
+    return status == PJ_STATUS_FROM_OS(ECONNREFUSED) ||
+           status == PJ_STATUS_FROM_OS(EPIPE);
+#endif
 }
 
-void ice_sess_on_peer_connection(pj_ice_sess *ice,
-				 pj_uint8_t transport_id,
-				 pj_status_t status,
-				 pj_sockaddr_t* remote_addr)
+void ice_tcp_event(pj_ice_sess *ice, unsigned comp_id, unsigned transport_id,
+                   pj_status_t status, const pj_sockaddr_t *peer,
+                   const pj_uint8_t *tsx_id, pj_bool_t reset)
 {
-    // The TCP link is now ready. We can now send the first STUN message (send
-    // connectivity check) This should trigger on_stun_request_complete when
-    // finished
-    if (!remote_addr)
-		return;
+    pj_ice_sess_check *check = NULL;
+    unsigned i, index = 0;
 
+    PJ_ASSERT_ON_FAIL(ice && peer, return);
     pj_grp_lock_acquire(ice->grp_lock);
+    if (ice->is_destroying || ice->is_complete)
+        goto done;
 
-    int current_check = -1;
-    pj_ice_sess_check *check = get_current_check_at_state(ice,remote_addr,
-							  PJ_ICE_SESS_CHECK_STATE_PENDING,
-							  &current_check);
-	if (!check) {
-		// Handle peer reflexive candidates (incoming are still waiting here)
-		check = get_current_check_at_state(ice, remote_addr,
-					PJ_ICE_SESS_CHECK_STATE_WAITING,
-					&current_check);
-		if (!check) {
-			pj_grp_lock_release(ice->grp_lock);
-			return;
-		}
-	}
+    for (i=0; i<ice->clist.count; ++i) {
+        pj_ice_sess_check *c = &ice->clist.checks[i];
 
-    const pj_ice_sess_cand *rcand = check->rcand;
-    if (rcand->type == PJ_ICE_CAND_TYPE_RELAYED && (
-		status == PJ_ERRNO_START_SYS + 104 || status == 130054 /* CONNECTION RESET BY PEER */ ||
-		status == PJ_ERRNO_START_SYS + 111 /* Connection refused */
-		)) {
-	/**
-	 * This part of the code is triggered when using ICE over TCP via TURN
-	 * In fact, the other peer has to authorize this peer to connect to
-	 * the relayed candidate. This is done by set_perm from the other case.
-	 * But from this side, we can't know if the peer has authorized us. If it's
-	 * not the case, the connection will got a CONNECTION RESET BY PEER status.
-	 * In this case, we try to reconnect few times with a delay between two
-	 * attempts.
-	 */
-	if (check->reconnect_count < PJ_ICE_TCP_MAX_RECONNECTION_COUNT) {
-		check->state = PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY;
-		check_set_state(ice, check,PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY,
-				status);
-		check->reconnect_count++;
-	} else {
-		// Max attempts reached. Fail this check.
-		LOG4((ice->obj_name, "Check %s: connection failed after %d attempts",
-			dump_check(ice->tmp.txt, sizeof(ice->tmp.txt), &ice->clist, check),
-			PJ_ICE_TCP_MAX_RECONNECTION_COUNT));
-		check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_FAILED, status);
-		on_check_complete(ice, check);
-	}
-	pj_grp_lock_release(ice->grp_lock);
-	return;
-    } else if (status != PJ_SUCCESS) {
-	if (rcand->type == PJ_ICE_CAND_TYPE_RELAYED) {
-		char raddr[PJ_INET6_ADDRSTRLEN + 10];
-		PJ_LOG(4, (ice->obj_name,
-				"Connection to TURN (%s) failed with status %u",
-				pj_sockaddr_print(&rcand->addr, raddr, sizeof(raddr), 3), status));
-	}
-	check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_FAILED, status);
-	on_check_complete(ice, check);
-	pj_grp_lock_release(ice->grp_lock);
-	return;
+        if (!c->tdata || c->lcand->transport != PJ_CAND_TCP_ACTIVE ||
+            (comp_id && c->lcand->comp_id != comp_id) ||
+            c->lcand->transport_id != transport_id ||
+            (c->state != PJ_ICE_SESS_CHECK_STATE_PENDING &&
+             !(reset && c->state == PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS)) ||
+            pj_sockaddr_cmp(peer, &c->rcand->addr) != 0 ||
+            (tsx_id && pj_memcmp(tsx_id, c->tdata->msg->hdr.tsx_id,
+                                  sizeof(c->tdata->msg->hdr.tsx_id)) != 0))
+        {
+            continue;
+        }
+        if (check) {
+            LOG4((ice->obj_name, "Ambiguous TCP completion ignored"));
+            goto done;
+        }
+        index = i;
+        check = c;
     }
+    if (!check)
+        goto done;
 
-    // TCP is correctly connected. Craft the message to send
-    const pj_ice_sess_cand *lcand = check->lcand;
-    if (check->tdata == NULL) {
-	LOG5((ice->obj_name, "Error sending STUN request, empty data"));
-	pj_grp_lock_release(ice->grp_lock);
-	return;
-    }
-    pj_ice_msg_data *msg_data =
-	PJ_POOL_ZALLOC_T(check->tdata->pool, pj_ice_msg_data);
-
-    msg_data->transport_id = transport_id;
-    msg_data->has_req_data = PJ_TRUE;
-    msg_data->data.req.ice = ice;
-    msg_data->data.req.clist = &ice->clist;
-    msg_data->data.req.ckid = current_check;
-    msg_data->data.req.lcand = check->lcand;
-    msg_data->data.req.rcand = check->rcand;
-
-    pj_ice_sess_comp *comp = find_comp(ice, lcand->comp_id);
-    // Note that USERNAME and MESSAGE-INTEGRITY will be added by the
-    // STUN session.
-
-    // Initiate STUN transaction to send the request
-    status = pj_stun_session_send_msg(comp->stun_sess, msg_data,
-					       PJ_FALSE, PJ_FALSE, &rcand->addr,
-					       pj_sockaddr_get_len(&rcand->addr),
-					       check->tdata);
-    pj_bool_t send_failed = status != PJ_SUCCESS && status != PJ_EPENDING;
-    if (send_failed) {
-        check->tdata = NULL;
-    }
-
-    if (rcand->type == PJ_ICE_CAND_TYPE_RELAYED && (
-		status == PJ_ERRNO_START_SYS + 104 || status == 130054 || /* CONNECTION RESET BY PEER */
-		status == PJ_ERRNO_START_SYS + 32 /* EPIPE */ ||
-		status == PJ_ERRNO_START_SYS + 111 /* Connection refused */
-		)) {
-		/**
-		 * This part of the code is triggered when using ICE over TCP via TURN
-		 * In fact, the other peer has to authorize this peer to connect to
-		 * the relayed candidate. This is done by set_perm from the other case.
-		 * But from this side, we can't know if the peer has authorized us. If it's
-		 * not the case, the connection will got a CONNECTION RESET BY PEER status.
-		 * In this case, we can try to reconnect a bit after and this until the check
-		 * reached its timeout.
-		 */
-
-		if (check->reconnect_count < PJ_ICE_TCP_MAX_RECONNECTION_COUNT) {
-			check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY,
-					status);
-			check->reconnect_count++;
-		} else {
-			// Max attempts reached. Fail this check.
-			LOG4((ice->obj_name, "Check %s: connection failed after %d attempts",
-				dump_check(ice->tmp.txt, sizeof(ice->tmp.txt), &ice->clist, check),
-				PJ_ICE_TCP_MAX_RECONNECTION_COUNT));
-			check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_FAILED, status);
-			on_check_complete(ice, check);
-			pj_grp_lock_release(ice->grp_lock);
-			return;
-		}
-    } else if (send_failed) {
-
-		if (rcand->type == PJ_ICE_CAND_TYPE_RELAYED) {
-			char raddr[PJ_INET6_ADDRSTRLEN + 10];
-			PJ_LOG(5, (ice->obj_name,
-					"STUN send message to TURN (%s) failed with status %u",
-					pj_sockaddr_print(&rcand->addr, raddr, sizeof(raddr), 3), status));
-		}
-		pjnath_perror(ice->obj_name, "Error sending STUN request (on peer connection)", status);
-		pj_log_pop_indent();
-		check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_FAILED, status);
-		on_check_complete(ice, check);
+    if (status == PJ_SUCCESS) {
+        pj_ice_msg_data *msg = (pj_ice_msg_data*)check->tdata->token;
+        msg->data.req.ckid = index;
+        status = send_connectivity_check(ice, &ice->clist, index,
+                                         check->nominated, msg);
+        if (status == PJ_SUCCESS || status == PJ_EPENDING) {
+            check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS,
+                            status);
+            goto done;
+        }
+        /* send_msg consumes the request on failure. */
     } else {
-		check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS, status);
+        pj_ice_sess_comp *comp = find_comp(ice, check->lcand->comp_id);
+        pj_stun_session_cancel_req(comp->stun_sess, check->tdata,
+                                   PJ_FALSE, 0);
     }
-	pj_grp_lock_release(ice->grp_lock);
+    check->tdata = NULL;
+
+    /* A TURN peer may not have installed its permission yet. */
+    if (check->rcand->type == PJ_ICE_CAND_TYPE_RELAYED &&
+        may_retry_tcp(status) &&
+        check->reconnect_count < PJ_ICE_TCP_MAX_RECONNECTION_COUNT)
+    {
+        ++check->reconnect_count;
+        check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY,
+                        status);
+    } else {
+        check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_FAILED, status);
+        on_check_complete(ice, check);
+    }
+done:
+    pj_grp_lock_release(ice->grp_lock);
+}
+
+void ice_sess_on_peer_connection(pj_ice_sess *ice, pj_uint8_t transport_id,
+                                 pj_status_t status, pj_sockaddr_t *peer)
+{
+    ice_tcp_event(ice, 0, transport_id, status, peer, NULL, PJ_FALSE);
 }
 
 void ice_sess_on_peer_reset_connection(pj_ice_sess *ice,
-				       pj_uint8_t transport_id,
-				       pj_sockaddr_t* remote_addr)
+                                       pj_uint8_t transport_id,
+                                       pj_sockaddr_t *peer)
 {
-    // The TCP link is reset
-    if (!remote_addr)
-		return;
-
-    pj_grp_lock_acquire(ice->grp_lock);
-    pj_ice_sess_check *check = get_current_check_at_state(ice, remote_addr,
-							  PJ_ICE_SESS_CHECK_STATE_PENDING,
-							  NULL);
-	if (!check) {
-		// Handle peer reflexive candidates (incoming are still waiting here)
-		check = get_current_check_at_state(ice, remote_addr,
-					   PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS,
-					   NULL);
-
-		if (!check) {
-			pj_grp_lock_release(ice->grp_lock);
-			return;
-		}
-	}
-
-    const pj_ice_sess_cand *rcand = check->rcand;
-    if (rcand->type == PJ_ICE_CAND_TYPE_RELAYED) {
-	char raddr[PJ_INET6_ADDRSTRLEN + 10];
-	PJ_LOG(5, (ice->obj_name,
-			"Connection to TURN (%s) is reset",
-			pj_sockaddr_print(&rcand->addr, raddr, sizeof(raddr), 3)));
-
-	check->state = PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY;
-	check_set_state(ice, check,
-			PJ_ICE_SESS_CHECK_STATE_NEEDS_RETRY, 120104);
-    }
-
-    pj_grp_lock_release(ice->grp_lock);
+    ice_tcp_event(ice, 0, transport_id, PJ_STATUS_FROM_OS(OSERR_ECONNRESET),
+                  peer, NULL, PJ_TRUE);
 }
+#endif
 
 /* This callback is called when outgoing STUN request completed */
 static void on_stun_request_complete(pj_stun_session *stun_sess,

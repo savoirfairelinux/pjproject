@@ -17,6 +17,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 #include "test.h"
+#include "../pjnath/ice_tcp.h"
 #include "server.h"
 
 enum
@@ -2283,6 +2284,95 @@ int ice_passive_tcp_test(void)
 {
     int rc = passive_tcp_run(PJ_TRUE);
     return rc ? rc : passive_tcp_run(PJ_FALSE);
+}
+
+/* Both paths target the same peer. Completing transport 2 must not
+ * advance transport 1, even if its check is first in the checklist.
+ */
+int ice_tcp_connect_test(void)
+{
+    app_sess_t app;
+    struct wvp_test t;
+    struct wvp_sess a, b;
+    pj_ice_sess_cand remote;
+    pj_ice_sess_check *first, *second;
+    pj_str_t ip = pj_str((char*)"127.0.0.2");
+    pj_str_t fnd = pj_str((char*)"Hsecond");
+    pj_sockaddr local;
+    unsigned i, id;
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -10;
+    pj_bzero(&t, sizeof(t));
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+    pj_list_init(&t.txq);
+    t.pool = app.pool;
+    t.stun_cfg = &app.stun_cfg;
+    t.caller = &a;
+    t.callee = &b;
+    a.transport = PJ_CAND_TCP_ACTIVE;
+    if (wvp_create_sess(&t, &a, "active", PJ_ICE_SESS_ROLE_CONTROLLING,
+                        9, -2) ||
+        pj_sockaddr_init(pj_AF_INET(), &local, &ip, 9) ||
+        pj_ice_sess_add_cand(a.ice, 1, 2, PJ_ICE_CAND_TYPE_HOST, 65534,
+                             &fnd, &local, &local, NULL,
+                             pj_sockaddr_get_len(&local), &id,
+                             PJ_CAND_TCP_ACTIVE))
+    {
+        rc = -11; goto done;
+    }
+    a.ice->opt.aggressive = PJ_FALSE;
+    a.ice->cb.wait_tcp_connection = &tcp_pending;
+    b.ufrag = pj_str((char*)"remote");
+    b.pass = a.pass;
+    if (pj_sockaddr_init(pj_AF_INET(), &b.addr, &ip, 34512)) {
+        rc = -12; goto done;
+    }
+    wvp_init_rcand(&remote, &b.addr);
+    remote.transport = PJ_CAND_TCP_PASSIVE;
+    if (pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 1, &remote)
+        || a.ice->clist.count != 2 || pj_ice_sess_start_check(a.ice))
+    {
+        rc = -13; goto done;
+    }
+    first = &a.ice->clist.checks[0];
+    second = &a.ice->clist.checks[1];
+    for (i=0; i<200 && second->state != PJ_ICE_SESS_CHECK_STATE_PENDING;
+         ++i)
+    {
+        pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+        pj_thread_sleep(5);
+    }
+    if (first->state != PJ_ICE_SESS_CHECK_STATE_PENDING ||
+        second->state != PJ_ICE_SESS_CHECK_STATE_PENDING)
+    {
+        rc = -14; goto done;
+    }
+    /* A late completion of a replaced transaction has no authority over
+     * the new check, even when the remote endpoint and transport match.
+     */
+    ice_tcp_event(a.ice, 1, second->lcand->transport_id, PJ_SUCCESS,
+                  &b.addr, first->tdata->msg->hdr.tsx_id, PJ_FALSE);
+    if (!pj_list_empty(&t.txq) ||
+        second->state != PJ_ICE_SESS_CHECK_STATE_PENDING)
+    {
+        rc = -16; goto done;
+    }
+    ice_sess_on_peer_connection(a.ice, second->lcand->transport_id,
+                                PJ_SUCCESS, &b.addr);
+    if (first->state != PJ_ICE_SESS_CHECK_STATE_PENDING ||
+        second->state != PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS ||
+        pj_list_empty(&t.txq) ||
+        t.txq.next->transport_id != second->lcand->transport_id)
+    {
+        rc = -15;
+    }
+done:
+    if (a.ice) pj_ice_sess_destroy(a.ice);
+    destroy_stun_config(&app);
+    return rc;
 }
 #endif
 
