@@ -473,6 +473,19 @@
 #endif
 
 /**
+ * Optional upper bound, in milliseconds, on the regular nomination delay
+ * for a single component when neither candidate of the best valid pair
+ * is relayed and no higher-priority check is pending. Eligibility is
+ * rechecked at expiry. If lost, the original deadline still applies.
+ * This does not apply to Trickle ICE or extend a shorter session delay.
+ *
+ * Default: 0 (disabled).
+ */
+#ifndef PJ_ICE_DIRECT_NOMINATION_DELAY
+#   define PJ_ICE_DIRECT_NOMINATION_DELAY           0
+#endif
+
+/**
  * Specify whether to check the source address of the incoming messages.
  * The source address will be compared to the remote candidate which has
  * a completed connectivity check or received a connectivity check.
