@@ -90,13 +90,6 @@ static pj_uint8_t srflx_pref_table[PJ_ICE_CAND_TYPE_MAX] =
 
 //////////////////////////////////////////////////////////////////////////////
 
-static pj_uint16_t GETVAL16H(const pj_uint8_t *buf1, const pj_uint8_t *buf2)
-{
-    return (pj_uint16_t) ((buf1[0] << 8) | (buf2[0] << 0));
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
 /* ICE callbacks */
 static void        on_valid_pair(pj_ice_sess *ice);
 static void	       on_ice_destroy(pj_ice_sess *ice);
@@ -267,9 +260,6 @@ struct pj_ice_strans
     pj_bool_t                loc_cand_end;/**< Trickle ICE: local has
                                                signalled end of candidate? */
     pj_uint8_t               rtp_pkt[MAX_RTP_SIZE];
-    pj_uint8_t               rx_buffer[MAX_RTP_SIZE];
-    pj_uint16_t              rx_buffer_size;
-    pj_uint16_t              rx_wanted_size;
 };
 
 
@@ -490,6 +480,8 @@ static pj_status_t add_update_turn(pj_ice_strans *ice_st,
     if (status != PJ_SUCCESS) {
         return status;
     }
+    if (turn_cfg->alloc_param.peer_conn_type == PJ_TURN_TP_TCP)
+        ice_tcp_frame_turn(comp->turn[idx].sock);
 
     if (new_cand) {
         /* Commit the relayed candidate before pj_turn_sock_alloc(), as
@@ -3168,107 +3160,12 @@ static void turn_on_rx_data(pj_turn_sock *turn_sock,
         }
 
     } else {
-
-	/* Hand over the packet to ICE */
-	if (comp->ice_st->cfg.turn_tp[GET_TP_IDX(data->transport_id)].alloc_param.peer_conn_type ==
-            PJ_TURN_TP_TCP && pkt_len > 0) {
-	    unsigned parsed = 0;
-	    pj_status_t status;
-
-	    do {
-		pj_uint16_t leftover = pkt_len - parsed;
-		pj_uint8_t *current_packet = ((pj_uint8_t *)(pkt)) + parsed;
-
-		/**
-		 * RFC6544, the packet is wrapped into a packet following the
-		 * RFC4571
-		 */
-		pj_bool_t store_remaining = PJ_TRUE;
-		if (comp->ice_st->rx_buffer_size ||
-		    comp->ice_st->rx_wanted_size)
-		{
-		    /* a single packet left to process */
-		    if (comp->ice_st->rx_buffer_size == 1 && comp->ice_st->rx_wanted_size == 0) {
-			/* get last frame's lenght from its header */
-			leftover = GETVAL16H(comp->ice_st->rx_buffer,
-					     current_packet);
-			/* adjust counters accordingly */
-			comp->ice_st->rx_buffer_size = 0;
-			current_packet++;
-			parsed++;
-
-			if (leftover + parsed <= pkt_len) {
-			    /* we didn't get what we were promissed in the
-			     * header. furthermore, this was the last frame and
-			     * therefore we're done.
-			     */
-			    store_remaining = PJ_FALSE;
-			    parsed += leftover;
-			} else {
-			    comp->ice_st->rx_wanted_size = leftover;
-			}
-		    } else if (leftover + comp->ice_st->rx_buffer_size >=
-			       comp->ice_st->rx_wanted_size)
-		    {
-			/* We have enough leftover bytes in buffer to build a new
-			 * packet and parse it
-			 */
-			store_remaining = PJ_FALSE;
-
-			pj_uint16_t eaten_bytes = comp->ice_st->rx_wanted_size -
-						  comp->ice_st->rx_buffer_size;
-			pj_memcpy(comp->ice_st->rx_buffer +
-				  comp->ice_st->rx_buffer_size,
-				  current_packet, eaten_bytes);
-
-			leftover        = comp->ice_st->rx_wanted_size;
-			current_packet  = comp->ice_st->rx_buffer;
-			parsed         += eaten_bytes;
-
-			comp->ice_st->rx_buffer_size  = 0;
-			comp->ice_st->rx_wanted_size  = 0;
-		    }
-		} else if (leftover > 1) {
-		    leftover = GETVAL16H(current_packet, current_packet+1);
-		    current_packet += 2;
-		    parsed         += 2;
-		    if (leftover + parsed <= pkt_len) {
-			store_remaining  = PJ_FALSE;
-			parsed          += leftover;
-		    } else {
-			comp->ice_st->rx_wanted_size = leftover;
-		    }
-		}
-
-		if (store_remaining) {
-		    leftover = pkt_len - parsed;
-		    pj_memcpy(comp->ice_st->rx_buffer +
-			      comp->ice_st->rx_buffer_size,
-			      current_packet, leftover);
-		    comp->ice_st->rx_buffer_size += leftover;
-		    status = PJ_SUCCESS;
-		    break;
-		}
-
-		status = pj_ice_sess_on_rx_pkt(comp->ice_st->ice, comp->comp_id,
-					       data->transport_id,
-					       current_packet, leftover,
-					       peer_addr, addr_len);
-		if (status != PJ_SUCCESS) {
-		    ice_st_perror(comp->ice_st,
-				  "Error processing packet from TURN relay",
-				  status);
-		}
-	    } while (parsed < pkt_len);
-	} else {
-	    status = pj_ice_sess_on_rx_pkt(comp->ice_st->ice, comp->comp_id,
-					   data->transport_id, pkt, pkt_len,
-					   peer_addr, addr_len);
-	    if (status != PJ_SUCCESS)
-		ice_st_perror(comp->ice_st,
-			      "Error processing packet from TURN relay",
-			      status);
-	}
+        status = pj_ice_sess_on_rx_pkt(comp->ice_st->ice, comp->comp_id,
+                                       data->transport_id, pkt, pkt_len,
+                                       peer_addr, addr_len);
+        if (status != PJ_SUCCESS)
+            ice_st_perror(comp->ice_st, "Error processing TURN packet",
+                          status);
     }
 
     pj_grp_lock_dec_ref(comp->ice_st->grp_lock);
