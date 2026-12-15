@@ -112,8 +112,6 @@ static void        ice_rx_data(pj_ice_sess *ice,
 static pj_status_t ice_wait_tcp_connection(pj_ice_sess *ice,
 					   unsigned check_id);
 
-static pj_status_t ice_reconnect_tcp_connection(pj_ice_sess *ice,
-						unsigned check_id);
 
 static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice,
 					    unsigned check_id);
@@ -564,6 +562,7 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
     unsigned comp_idx = comp->comp_id - 1;
     const pj_ice_sess_cand *base = NULL;
     const pj_sockaddr *laddr, *maddr;
+    pj_sockaddr base_addr;
     unsigned i;
     pj_stun_sock_cb sock_cb;
     sock_user_data *data;
@@ -574,6 +573,7 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
 
     laddr = &sock_cfg->user_mapping[comp_idx].local_addr;
     maddr = &sock_cfg->user_mapping[comp_idx].mapped_addr;
+    pj_sockaddr_cp(&base_addr, laddr);
 
     pj_bzero(&sock_cb, sizeof(sock_cb));
     sock_cb.on_rx_data = &stun_on_rx_data;
@@ -612,7 +612,9 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
         const pj_ice_sess_cand *host = &comp->cand_list[i];
         if (host->type == PJ_ICE_CAND_TYPE_HOST &&
             host->transport == cand->transport &&
-            pj_sockaddr_cmp(laddr, &host->addr) == 0)
+            (pj_sockaddr_cmp(laddr, &host->addr) == 0 ||
+             (cand->transport == PJ_CAND_TCP_ACTIVE &&
+              pj_sockaddr_cmp(laddr, &host->base_addr) == 0)))
         {
             base = host;
             break;
@@ -633,6 +635,7 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
     /* An active mapping advertises port 9, not another listening socket. */
     if (cand->transport == PJ_CAND_TCP_ACTIVE && base) {
         cand->transport_id = base->transport_id;
+        pj_sockaddr_cp(&base_addr, &base->base_addr);
     } else {
         pj_sockaddr_cp(&sock_cfg->bound_addr, laddr);
         if (cand->transport == PJ_CAND_TCP_ACTIVE) {
@@ -649,12 +652,21 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
                                       &comp->stun[idx].sock);
         if (status != PJ_SUCCESS)
             return status;
+
+        if (cand->transport == PJ_CAND_TCP_ACTIVE) {
+            pj_stun_sock_info info;
+
+            status = pj_stun_sock_get_info(comp->stun[idx].sock, &info);
+            if (status != PJ_SUCCESS)
+                return status;
+            pj_sockaddr_cp(&base_addr, &info.aliases[0]);
+        }
     }
 
     /* Update and commit NAT-assisted candidate. */
     pj_sockaddr_cp(&cand->addr, maddr);
-    pj_sockaddr_cp(&cand->base_addr, laddr);
-    pj_sockaddr_cp(&cand->rel_addr, &cand->base_addr);
+    pj_sockaddr_cp(&cand->base_addr, &base_addr);
+    pj_sockaddr_cp(&cand->rel_addr, laddr);
     pj_ice_calc_foundation(ice_st->pool, &cand->foundation,
         cand->type, &cand->base_addr);
     comp->cand_cnt++;
@@ -667,7 +679,7 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
 
         pj_memset(&stun_sock_info, 0, sizeof(stun_sock_info));
         stun_sock_info.alias_cnt = 1;
-        pj_sockaddr_cp(&stun_sock_info.aliases[0], laddr);
+        pj_sockaddr_cp(&stun_sock_info.aliases[0], &base_addr);
         return add_local_candidate(cand, idx, 0, &cand_cnt, &max_cand_cnt,
                                    stun_sock_info, ice_st, comp,
                                    cand->transport);
@@ -1576,7 +1588,7 @@ PJ_DEF(pj_status_t) pj_ice_strans_init_ice(pj_ice_strans *ice_st,
     ice_cb.on_tx_pkt = &ice_tx_pkt;
 #if PJ_HAS_TCP
     ice_cb.wait_tcp_connection      = &ice_wait_tcp_connection;
-    ice_cb.reconnect_tcp_connection = &ice_reconnect_tcp_connection;
+    ice_cb.reconnect_tcp_connection = &ice_wait_tcp_connection;
     ice_cb.close_tcp_connection     = &ice_close_tcp_connection;
     ice_cb.on_ice_destroy           = &on_ice_destroy;
 #endif
@@ -2714,8 +2726,7 @@ static pj_stun_sock *tcp_check_sock(pj_ice_sess *ice,
     return st->comp[local->comp_id-1]->stun[idx].sock;
 }
 
-static pj_status_t open_tcp_check(pj_ice_sess *ice, unsigned id,
-                                  pj_bool_t retry)
+static pj_status_t ice_wait_tcp_connection(pj_ice_sess *ice, unsigned id)
 {
     const pj_ice_sess_check *check = &ice->clist.checks[id];
     pj_stun_sock *sock = tcp_check_sock(ice, check->lcand);
@@ -2727,17 +2738,7 @@ static pj_status_t open_tcp_check(pj_ice_sess *ice, unsigned id,
     pj_memcpy(path.tsx_id, check->tdata->msg->hdr.tsx_id,
               sizeof(path.tsx_id));
     path.notify = &tcp_notify;
-    return ice_tcp_connect(sock, &path, &check->rcand->addr, retry);
-}
-
-static pj_status_t ice_wait_tcp_connection(pj_ice_sess *ice, unsigned id)
-{
-    return open_tcp_check(ice, id, PJ_FALSE);
-}
-
-static pj_status_t ice_reconnect_tcp_connection(pj_ice_sess *ice, unsigned id)
-{
-    return open_tcp_check(ice, id, PJ_TRUE);
+    return ice_tcp_connect(sock, &path, &check->rcand->addr);
 }
 
 static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice, unsigned id)
@@ -2745,10 +2746,11 @@ static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice, unsigned id)
     const pj_ice_sess_check *check = &ice->clist.checks[id];
     pj_stun_sock *sock = tcp_check_sock(ice, check->lcand);
 
-    if (!sock)
+    if (!sock || !check->tdata)
         return PJ_EINVALIDOP;
     return ice_tcp_close(sock, &check->lcand->base_addr,
-                         &check->rcand->addr, PJ_FALSE);
+                         &check->rcand->addr, check->tdata->msg->hdr.tsx_id,
+                         PJ_FALSE);
 }
 
 static pj_status_t ice_close_remaining_tcp(pj_ice_sess *ice)
@@ -2785,7 +2787,7 @@ static pj_status_t ice_close_remaining_tcp(pj_ice_sess *ice)
                                      CREATE_TP_ID(TP_STUN, j);
                 ice_tcp_close(sock, &valid_check->lcand->base_addr,
                               selected ? &valid_check->rcand->addr : NULL,
-                              PJ_TRUE);
+                              NULL, PJ_TRUE);
             }
         }
 	}
