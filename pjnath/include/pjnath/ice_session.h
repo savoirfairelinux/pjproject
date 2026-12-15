@@ -836,9 +836,11 @@ typedef struct pj_ice_sess_options
     pj_bool_t check_src_addr;
 
     /**
-     * For a controlling agent, specify how long it wants to wait
-     * in milliseconds for passive candidates and wait for connection
-     * attempts
+     * For a controlling agent, specify how long to wait, in milliseconds,
+     * for an incoming check on a compatible passive TCP candidate after
+     * the outgoing checks have finished. A negative value disables this
+     * dedicated timeout, leaving the normal valid-pair timeout where
+     * applicable.
      */
     int         agent_passive_timeout;
 
