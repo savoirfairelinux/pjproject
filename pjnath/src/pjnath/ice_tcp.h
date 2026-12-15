@@ -3,6 +3,21 @@
 
 #include <pjnath/ice_session.h>
 #include <pjnath/stun_sock.h>
+#include <pjnath/turn_sock.h>
+
+/* RFC 4571 parsing state belongs to a single TCP byte stream. */
+typedef struct ice_tcp_reader
+{
+    unsigned header_bytes;
+    unsigned length;
+    unsigned used;
+    pj_uint8_t *buffer;
+} ice_tcp_reader;
+
+pj_status_t ice_tcp_read_frame(ice_tcp_reader *rx, pj_pool_t *pool,
+                               pj_uint8_t **input, pj_size_t *remaining,
+                               pj_uint8_t **frame, unsigned *length);
+void ice_tcp_frame_turn(pj_turn_sock *sock);
 
 #if PJ_HAS_TCP
 /* A checklist entry can move, and its request may have been replaced

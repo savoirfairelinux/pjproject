@@ -41,12 +41,6 @@
 
 enum { MAX_BIND_RETRY = 100 };
 
-#if PJ_HAS_TCP
-// The head of a RTP packet is stored in a 16 bits header, so the max size of a
-// packet is 65536
-#define MAX_RTP_SIZE 65536
-#endif
-
 typedef struct outgoing_sock {
     pj_sock_t       fd;
     pj_activesock_t *sock;
@@ -72,11 +66,8 @@ typedef struct tcp_route {
 
 typedef struct rx_buf {
     pj_activesock_t *asock;
-    pj_uint8_t      rx_buffer[MAX_RTP_SIZE];
-    pj_uint16_t     rx_buffer_size;
-    pj_uint16_t     rx_wanted_size;
+    ice_tcp_reader  reader;
     struct          rx_buf *next;
-    struct          rx_buf *prev;
 } rx_buf;
 
 struct pj_stun_sock
@@ -120,9 +111,54 @@ struct pj_stun_sock
 
 //////////////////////////////////////////////////////////////////////////////
 
-static pj_uint16_t GETVAL16H(const pj_uint8_t *buf1, const pj_uint8_t *buf2)
+pj_status_t ice_tcp_read_frame(ice_tcp_reader *rx, pj_pool_t *pool,
+                               pj_uint8_t **input, pj_size_t *remaining,
+                               pj_uint8_t **frame, unsigned *length)
 {
-    return (pj_uint16_t) ((buf1[0] << 8) | (buf2[0] << 0));
+    while (*remaining) {
+        unsigned take;
+
+        if (rx->header_bytes < 2) {
+            rx->length = (rx->length << 8) | **input;
+            ++*input;
+            --*remaining;
+            if (++rx->header_bytes != 2)
+                continue;
+            if (!rx->length) {
+                rx->header_bytes = 0;   /* RFC 4571 null packet */
+                continue;
+            }
+        }
+
+        if (!rx->used && *remaining >= rx->length) {
+            *frame = *input;
+            *input += rx->length;
+            *remaining -= rx->length;
+        } else {
+            if (!*remaining)
+                return PJ_EPENDING;
+            /* Allocate only for fragmented frames, once per stream. */
+            if (!rx->buffer) {
+                rx->buffer = (pj_uint8_t*)pj_pool_alloc(pool, 65535);
+                if (!rx->buffer)
+                    return PJ_ENOMEM;
+            }
+            take = rx->length - rx->used;
+            if (take > *remaining)
+                take = (unsigned)*remaining;
+            pj_memcpy(rx->buffer + rx->used, *input, take);
+            rx->used += take;
+            *input += take;
+            *remaining -= take;
+            if (rx->used != rx->length)
+                return PJ_EPENDING;
+            *frame = rx->buffer;
+        }
+        *length = rx->length;
+        rx->used = rx->length = rx->header_bytes = 0;
+        return PJ_SUCCESS;
+    }
+    return PJ_EPENDING;
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -534,103 +570,49 @@ static pj_bool_t parse_rx_packet(pj_activesock_t *asock,
 {
 
     pj_stun_sock *stun_sock = (pj_stun_sock*) pj_activesock_get_user_data(asock);
+    pj_uint8_t *next = (pj_uint8_t*)data;
+    pj_bool_t result = PJ_TRUE;
+    pj_status_t status;
+    rx_buf *buf = NULL;
+
     if (!stun_sock)
-	    return PJ_FALSE;
+        return PJ_FALSE;
 
     pj_grp_lock_acquire(stun_sock->grp_lock);
-    pj_uint16_t parsed = 0;
-    pj_status_t result = PJ_TRUE;
-    pj_status_t status;
-
 #if PJ_HAS_TCP
-    // Search current rx_buf
-    rx_buf* buf           = NULL;
-    rx_buf* stun_sock_buf = stun_sock->rx_buffers;
-    while (stun_sock_buf) {
-	if (stun_sock_buf->asock == asock) {
-	    buf = stun_sock_buf;
-	    break;
-	}
-	stun_sock_buf = stun_sock_buf->next;
-    }
-    if (!buf) {
-	// Create rx_buf, this buf will be released when the pool is released
-	buf = (rx_buf*)pj_pool_calloc(stun_sock->pool, 1, sizeof(rx_buf));
-	if (!buf) {
-	    PJ_LOG(5, (stun_sock->obj_name, "Cannot allocate memory for rx_buf"));
-	    status = pj_grp_lock_release(stun_sock->grp_lock);
-	    return PJ_FALSE;
-	}
-	buf->asock = asock;
-	buf->next = stun_sock->rx_buffers;
-	if (stun_sock->rx_buffers)
-	    stun_sock->rx_buffers->prev = buf;
-	stun_sock->rx_buffers = buf;
+    if (stun_sock->conn_type != PJ_STUN_TP_UDP) {
+        for (buf=stun_sock->rx_buffers; buf; buf=buf->next) {
+            if (buf->asock == asock)
+                break;
+        }
+        if (!buf) {
+            buf = PJ_POOL_ZALLOC_T(stun_sock->pool, rx_buf);
+            buf->asock = asock;
+            buf->next = stun_sock->rx_buffers;
+            stun_sock->rx_buffers = buf;
+        }
     }
 #endif
-
     do {
-	pj_uint16_t leftover = size - parsed;
-	pj_uint8_t *current_packet = ((pj_uint8_t *)(data)) + parsed;
+        pj_uint8_t *current_packet = next;
+        unsigned leftover = (unsigned)size;
+        pj_stun_msg_hdr *hdr;
+        pj_uint16_t type;
 
-#if PJ_HAS_TCP
-	if (stun_sock->conn_type != PJ_STUN_TP_UDP) {
-	    /* RFC6544, the packet is wrapped into a packet following the RFC4571 */
-	    pj_bool_t store_remaining = PJ_TRUE;
-	    if (buf->rx_buffer_size != 0 || buf->rx_wanted_size != 0) {
-		if (buf->rx_buffer_size == 1 && buf->rx_wanted_size == 0) {
-		    // In this case, we want to know the header size
-		    leftover = GETVAL16H(buf->rx_buffer, current_packet);
-
-		    buf->rx_buffer_size = 0;
-		    current_packet++;
-		    parsed++;
-
-		    if (leftover + parsed <= size) {
-			store_remaining  = PJ_FALSE;
-			parsed          += leftover;
-		    } else {
-			buf->rx_wanted_size = leftover;
-		    }
-
-		} else if (leftover + buf->rx_buffer_size >= buf->rx_wanted_size) {
-		    // We have enough data Build new packet to parse
-		    store_remaining = PJ_FALSE;
-		    pj_uint16_t eaten_bytes = buf->rx_wanted_size - buf->rx_buffer_size;
-		    pj_memcpy(buf->rx_buffer + buf->rx_buffer_size,
-			   current_packet, eaten_bytes);
-
-		    leftover        = buf->rx_wanted_size;
-		    current_packet  = buf->rx_buffer;
-		    parsed         += eaten_bytes;
-
-		    buf->rx_buffer_size  = 0;
-		    buf->rx_wanted_size  = 0;
-		}
-	    } else if (leftover > 1) {
-		leftover        = GETVAL16H(current_packet, current_packet+1);
-		current_packet += 2;
-		parsed         += 2;
-		if (leftover + parsed <= size) {
-		    store_remaining  = PJ_FALSE;
-		    parsed          += leftover;
-		} else {
-		    buf->rx_wanted_size = leftover;
-		}
-	    }
-	    if (store_remaining) {
-		leftover = size - parsed;
-		pj_memcpy(buf->rx_buffer + buf->rx_buffer_size,
-			  current_packet, leftover);
-		buf->rx_buffer_size += leftover;
-		break;
-	    }
-	} else {
-#endif
-	    parsed = size;
-#if PJ_HAS_TCP
-	}
-#endif
+        if (buf) {
+            status = ice_tcp_read_frame(&buf->reader, stun_sock->pool,
+                                        &next, &size, &current_packet,
+                                        &leftover);
+            if (status == PJ_EPENDING)
+                break;
+            if (status != PJ_SUCCESS) {
+                PJ_PERROR(2, (stun_sock->obj_name, status, "ICE-TCP frame"));
+                result = PJ_FALSE;
+                break;
+            }
+        } else {
+            size = 0;
+        }
 	/* Check that this is STUN message */
 	status = pj_stun_msg_check((const pj_uint8_t *)current_packet, leftover,
 				   PJ_STUN_IS_DATAGRAM | PJ_STUN_CHECK_PACKET);
@@ -643,8 +625,7 @@ static pj_bool_t parse_rx_packet(pj_activesock_t *asock,
 	 * We don't want to access the type directly from the header
 	 * since it may not be properly aligned.
 	 */
-	pj_stun_msg_hdr *hdr = (pj_stun_msg_hdr *)current_packet;
-	pj_uint16_t type;
+        hdr = (pj_stun_msg_hdr*)current_packet;
 	pj_memcpy(&type, &hdr->type, 2);
 	type = pj_ntohs(type);
 
@@ -678,19 +659,19 @@ process_app_data:
             stun_sock->route.sock = asock;
             stun_sock->route.peer = rx_addr;
 #endif
-            (*stun_sock->cb.on_rx_data)(stun_sock, current_packet,
-                                       (unsigned)leftover, rx_addr,
-                                       sock_addr_len);
+            result = stun_sock->cb.on_rx_data(stun_sock, current_packet,
+                                               leftover, rx_addr,
+                                               sock_addr_len);
 #if PJ_HAS_TCP
             stun_sock->route = saved;
 #endif
         }
 
 	result &= status != PJ_EGONE ? PJ_TRUE : PJ_FALSE;
-    } while (parsed < size && result);
+    } while (size && result && !stun_sock->is_destroying);
 
     status = pj_grp_lock_release(stun_sock->grp_lock);
-    return result;
+    return status == PJ_SUCCESS && result;
 }
 
 static pj_bool_t on_data_read(pj_activesock_t *asock,
