@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "c814bbc5_709b5571",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2839,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:52:54Z",
+      "side": 1,
+      "message": "[warning] Line 2839: 🟡 The absolute deadline is captured before invoking the TCP connection callback, but this schedules a fresh full timeout after the callback returns. Any time spent in the callback is added to the allowed connect duration, so a slow callback can leave the attempt pending past its recorded deadline. Schedule only the remaining interval (`deadline - now`) or recalculate the earliest deadline when arming the timer.",
+      "revId": "85109327821246e691dab5022c3c98ef9681d983",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
