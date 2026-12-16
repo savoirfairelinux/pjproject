@@ -1,0 +1,55 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "5e26e833_00ee4275",
+        "filename": "pjnath/src/pjnath-test/ice_test.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2901,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:41:33Z",
+      "side": 1,
+      "message": "[warning] Line 2901: 🟡 This allows only 100 ms of scheduling jitter between reading the clock and rearming the timer. A preempted or overloaded CI runner can exceed that without a deadline bug, failing this test; use a larger tolerance and a correspondingly larger separation from the deliberately late poll.",
+      "revId": "8cdf4d512873d8a37ef395a7ecacf564d21e009e",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "c4401101_a14d4384",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1622,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:41:33Z",
+      "side": 1,
+      "message": "[warning] Line 1622: 🟡 A remote peer-reflexive candidate is not necessarily direct: an incoming check from an unadvertised TURN allocation is learned as PRFLX, so this test can cap nomination of a relayed path. Treat remote PRFLX candidates as ineligible unless their non-relayed origin is known, and cover that case.",
+      "revId": "8cdf4d512873d8a37ef395a7ecacf564d21e009e",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "174c2e2a_c534d98a",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1631,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:41:33Z",
+      "side": 1,
+      "message": "[warning] Line 1631: 🟡 After a role conflict, existing checklist priorities retain the old role, while newly valid pairs use the new one. For reversed local/remote priorities, a genuinely higher-priority pending pair can compare equal here and be nominated over at the cap. Recalculate checklist priorities on role change, or compare using consistently recalculated priorities.",
+      "revId": "8cdf4d512873d8a37ef395a7ecacf564d21e009e",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
