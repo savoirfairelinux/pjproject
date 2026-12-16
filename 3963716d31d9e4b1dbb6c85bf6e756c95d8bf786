@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "237e77f9_ccccb5dd",
+        "filename": "pjnath/src/pjnath-test/ice_test.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2356,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:49:16Z",
+      "side": 1,
+      "message": "[error] Line 2356: 🔴 This test calls `ice_tcp_event` from outside the pjnath library, but the new function is not exported with `PJ_DECL`/`PJ_DEF`. Windows DLL builds therefore cannot link the test executable. Exercise an exported API or export an appropriate test hook.",
+      "revId": "3963716d31d9e4b1dbb6c85bf6e756c95d8bf786",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "cf39d354_7fa43dd8",
+        "filename": "pjnath/src/pjnath/stun_sock.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1548,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:49:16Z",
+      "side": 1,
+      "message": "[error] Line 1548: 🔴 A second check for the same base and peer closes the first check\u0027s still-connecting socket without notifying it. Distinct remote candidates can have the same address (for example host and relayed candidates), so both checks can remain in the checklist; the first stays pending and its timeout can then close the replacement connection. Share the pending connection and notify every waiting transaction, or keep the attempts separate.",
+      "revId": "3963716d31d9e4b1dbb6c85bf6e756c95d8bf786",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
