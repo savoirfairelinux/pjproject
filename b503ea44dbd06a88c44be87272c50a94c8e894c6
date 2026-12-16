@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "78cf804d_0c5c6e7b",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1269,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:59:38Z",
+      "side": 1,
+      "message": "[error] Line 1269: 🔴 Active TCP host candidates advertise port 9 in `addr` while retaining the real socket address in `base_addr`. For an active mapping whose local base has a real port, this new transport filter prevents the old address match and checklist creation fails with `PJNATH_EICENOHOSTCAND`. Match the actual base/path and transport ID as appropriate for active candidates, and cover a mapping whose base port is not 9.",
+      "revId": "b503ea44dbd06a88c44be87272c50a94c8e894c6",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "02b18b10_c9976f1c",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2728,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:59:38Z",
+      "side": 1,
+      "message": "[error] Line 2728: 🔴 `comp-\u003estun_sess` is always created as `PJ_STUN_TP_UDP`, so this enables STUN retransmissions for every passive and simultaneous-open TCP check. TCP checks must use the reliable-transport transaction policy: retransmitting generates duplicate requests on the stream and changes the timeout behavior. Select retransmission from the candidate\u0027s actual transport, and test that TCP sends only once while UDP still retransmits.",
+      "revId": "b503ea44dbd06a88c44be87272c50a94c8e894c6",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
