@@ -612,23 +612,6 @@ PJ_DEF(pj_status_t) pj_ice_sess_detach_grp_lock(pj_ice_sess *ice,
 
 
 /*
- * Change session role.
- */
-PJ_DEF(pj_status_t) pj_ice_sess_change_role(pj_ice_sess *ice,
-                                            pj_ice_sess_role new_role)
-{
-    PJ_ASSERT_RETURN(ice, PJ_EINVAL);
-
-    if (new_role != ice->role) {
-        ice->role = new_role;
-        LOG4((ice->obj_name, "Role changed to %s", role_names[new_role]));
-    }
-
-    return PJ_SUCCESS;
-}
-
-
-/*
  * Change type preference
  */
 PJ_DEF(pj_status_t) pj_ice_sess_set_prefs(pj_ice_sess *ice,
@@ -1628,6 +1611,45 @@ static void update_comp_check(pj_ice_sess *ice, unsigned comp_id,
     }
 }
 
+PJ_DEF(pj_status_t) pj_ice_sess_change_role(pj_ice_sess *ice,
+                                          pj_ice_sess_role new_role)
+{
+    unsigned i;
+
+    PJ_ASSERT_RETURN(ice, PJ_EINVAL);
+    pj_grp_lock_acquire(ice->grp_lock);
+
+    if (new_role != ice->role) {
+        ice->role = new_role;
+        LOG4((ice->obj_name, "Role changed to %s", role_names[new_role]));
+
+        if (!ice->is_complete) {
+            for (i=0; i<ice->clist.count; ++i) {
+                pj_ice_sess_check *check = &ice->clist.checks[i];
+                check->prio = CALC_CHECK_PRIO(ice, check->lcand, check->rcand);
+            }
+            if (ice->clist.count)
+                sort_checklist(ice, &ice->clist);
+
+            for (i=0; i<ice->comp_cnt; ++i) {
+                ice->comp[i].valid_check = NULL;
+                ice->comp[i].nominated_check = NULL;
+            }
+            for (i=0; i<ice->valid_list.count; ++i) {
+                pj_ice_sess_check *check = &ice->valid_list.checks[i];
+                check->prio = CALC_CHECK_PRIO(ice, check->lcand, check->rcand);
+                update_comp_check(ice, check->lcand->comp_id, check);
+            }
+            if (ice->valid_list.count)
+                sort_checklist(ice, &ice->valid_list);
+        }
+    }
+
+    pj_grp_lock_release(ice->grp_lock);
+    return PJ_SUCCESS;
+}
+
+
 /* RFC 6544 section 6.2 removes local passive pairs from the checklist,
  * not from the set of candidates which can receive a triggered check.
  * A component ID of zero matches any component.
@@ -1730,11 +1752,30 @@ static unsigned get_nomination_delay(const pj_ice_sess *ice)
         return delay;
     }
 
+    /* The base of a remote peer-reflexive candidate is unknown. */
     best = ice->comp[0].valid_check;
     if (best->lcand->type == PJ_ICE_CAND_TYPE_RELAYED ||
-        best->rcand->type == PJ_ICE_CAND_TYPE_RELAYED)
+        best->rcand->type == PJ_ICE_CAND_TYPE_RELAYED ||
+        best->rcand->type == PJ_ICE_CAND_TYPE_PRFLX)
     {
         return delay;
+    }
+
+    /* A local PRFLX inherits the base and transport of its check. */
+    if (best->lcand->type == PJ_ICE_CAND_TYPE_PRFLX) {
+        const pj_ice_sess_cand *local = best->lcand;
+
+        for (i=0; i<ice->lcand_cnt; ++i) {
+            const pj_ice_sess_cand *c = &ice->lcand[i];
+
+            if (c->type == PJ_ICE_CAND_TYPE_RELAYED &&
+                c->comp_id == local->comp_id &&
+                c->transport_id == local->transport_id &&
+                pj_sockaddr_cmp(&c->base_addr, &local->base_addr) == 0)
+            {
+                return delay;
+            }
+        }
     }
 
     for (i=0; i<ice->clist.count; ++i) {
@@ -1779,7 +1820,7 @@ static void on_nomination_timeout(pj_ice_sess *ice)
         return;
     }
 
-    /* A triggered check may have added a better pair during the cap.
+    /* A triggered check may have changed the best pair during the cap.
      * Wait only until the original deadline, even if polling was late.
      */
     if ((remaining.sec || remaining.msec) &&
@@ -2009,6 +2050,7 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
          ice->timer.id == TIMER_WAIT_VALID_PAIR))
     {
         pj_time_val delay;
+        unsigned delay_ms;
 
         for (i=0; i<ice->comp_cnt; ++i) {
             if (ice->comp[i].valid_check == NULL)
@@ -2025,9 +2067,8 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
         pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap, &ice->timer,
                                        TIMER_NONE);
 
-        delay.sec = 0;
-        delay.msec = get_nomination_delay(ice);
-        if (delay.msec < ice->opt.nominated_check_delay) {
+        delay_ms = get_nomination_delay(ice);
+        if (delay_ms < ice->opt.nominated_check_delay) {
             timer_data *td = (timer_data*)ice->clist.timer.user_data;
             pj_status_t status = pj_gettickcount(&td->nomination_deadline);
 
@@ -2039,9 +2080,10 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
             td->nomination_deadline.msec += ice->opt.nominated_check_delay%1000;
             pj_time_val_normalize(&td->nomination_deadline);
         }
-        LOG4((ice->obj_name, "Scheduling nominated check in %ld ms",
-              delay.msec));
-        pj_time_val_normalize(&delay);
+        LOG4((ice->obj_name, "Scheduling nominated check in %u ms",
+              delay_ms));
+        delay.sec = delay_ms / 1000;
+        delay.msec = delay_ms % 1000;
         return schedule_nomination(ice, &delay);
     }
 
@@ -3446,6 +3488,19 @@ void ice_sess_on_peer_reset_connection(pj_ice_sess *ice,
 }
 #endif
 
+static unsigned find_check_by_request(const pj_ice_sess_checklist *clist,
+                                      unsigned index,
+                                      const pj_stun_tx_data *request)
+{
+    if (index >= clist->count || clist->checks[index].tdata != request) {
+        for (index=0; index<clist->count; ++index) {
+            if (clist->checks[index].tdata == request)
+                break;
+        }
+    }
+    return index;
+}
+
 /* This callback is called when outgoing STUN request completed */
 static void on_stun_request_complete(pj_stun_session *stun_sess,
                                      pj_status_t status,
@@ -3482,25 +3537,17 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
     }
 
     /* Verify check (check ID may change as the list is re-sorted) */
-    if (ckid >= clist->count || tdata != clist->checks[ckid].tdata) {
-        for (i = 0; i < clist->count; ++i) {
-            if (clist->checks[i].tdata == tdata)
-                break;
-        }
-        if (i == clist->count) {
-            /* The check has been pruned or its request replaced */
-            pj_grp_lock_release(ice->grp_lock);
-            return;
-        }
-        ckid = i;
+    ckid = find_check_by_request(clist, ckid, tdata);
+    if (ckid == clist->count) {
+        /* The check has been pruned or its request replaced */
+        pj_grp_lock_release(ice->grp_lock);
+        return;
     }
     check = &clist->checks[ckid];
 
-    /* Mark STUN transaction as complete */
-    check->tdata = NULL;
-
     /* Check if ICE has been completed */
     if (ice->is_complete) {
+        check->tdata = NULL;
         PJ_LOG(5, (ice->obj_name,
               "Ignored completed STUN request after ICE nego has been "
               "completed!"));
@@ -3548,9 +3595,13 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
                 LOG4((ice->obj_name,
                       "Changing role because of role conflict response"));
                 pj_ice_sess_change_role(ice, new_role);
+                ckid = find_check_by_request(clist, ckid, tdata);
+                pj_assert(ckid < clist->count);
+                check = &clist->checks[ckid];
             }
 
             /* Resend request */
+            check->tdata = NULL;
             LOG4((ice->obj_name, "Resending check because of role conflict"));
             pj_log_push_indent();
             check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_WAITING, 0);
@@ -3561,6 +3612,7 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
             return;
         }
 
+        check->tdata = NULL;
         pj_strerror(status, errmsg, sizeof(errmsg));
         LOG4((ice->obj_name,
              "Check %s%s: connectivity check FAILED: %s",
@@ -3575,6 +3627,8 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
         pj_grp_lock_release(ice->grp_lock);
         return;
     }
+
+    check->tdata = NULL;
 
 
     /* 7.1.2.1.  Failure Cases
