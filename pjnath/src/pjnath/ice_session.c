@@ -1718,11 +1718,30 @@ static unsigned get_nomination_delay(const pj_ice_sess *ice)
         return delay;
     }
 
+    /* The base of a remote peer-reflexive candidate is unknown. */
     best = ice->comp[0].valid_check;
     if (best->lcand->type == PJ_ICE_CAND_TYPE_RELAYED ||
-        best->rcand->type == PJ_ICE_CAND_TYPE_RELAYED)
+        best->rcand->type == PJ_ICE_CAND_TYPE_RELAYED ||
+        best->rcand->type == PJ_ICE_CAND_TYPE_PRFLX)
     {
         return delay;
+    }
+
+    /* A local PRFLX inherits the base and transport of its check. */
+    if (best->lcand->type == PJ_ICE_CAND_TYPE_PRFLX) {
+        const pj_ice_sess_cand *local = best->lcand;
+
+        for (i=0; i<ice->lcand_cnt; ++i) {
+            const pj_ice_sess_cand *c = &ice->lcand[i];
+
+            if (c->type == PJ_ICE_CAND_TYPE_RELAYED &&
+                c->comp_id == local->comp_id &&
+                c->transport_id == local->transport_id &&
+                pj_sockaddr_cmp(&c->base_addr, &local->base_addr) == 0)
+            {
+                return delay;
+            }
+        }
     }
 
     for (i=0; i<ice->clist.count; ++i) {
@@ -1767,7 +1786,7 @@ static void on_nomination_timeout(pj_ice_sess *ice)
         return;
     }
 
-    /* A triggered check may have added a better pair during the cap.
+    /* A triggered check may have changed the best pair during the cap.
      * Wait only until the original deadline, even if polling was late.
      */
     if ((remaining.sec || remaining.msec) &&
@@ -1986,6 +2005,7 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
          ice->timer.id == TIMER_WAIT_VALID_PAIR))
     {
         pj_time_val delay;
+        unsigned delay_ms;
 
         for (i=0; i<ice->comp_cnt; ++i) {
             if (ice->comp[i].valid_check == NULL)
@@ -2002,9 +2022,8 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
         pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap, &ice->timer,
                                        TIMER_NONE);
 
-        delay.sec = 0;
-        delay.msec = get_nomination_delay(ice);
-        if (delay.msec < ice->opt.nominated_check_delay) {
+        delay_ms = get_nomination_delay(ice);
+        if (delay_ms < ice->opt.nominated_check_delay) {
             timer_data *td = (timer_data*)ice->clist.timer.user_data;
             pj_status_t status = pj_gettickcount(&td->nomination_deadline);
 
@@ -2016,9 +2035,10 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
             td->nomination_deadline.msec += ice->opt.nominated_check_delay%1000;
             pj_time_val_normalize(&td->nomination_deadline);
         }
-        LOG4((ice->obj_name, "Scheduling nominated check in %ld ms",
-              delay.msec));
-        pj_time_val_normalize(&delay);
+        LOG4((ice->obj_name, "Scheduling nominated check in %u ms",
+              delay_ms));
+        delay.sec = delay_ms / 1000;
+        delay.msec = delay_ms % 1000;
         return schedule_nomination(ice, &delay);
     }
 
