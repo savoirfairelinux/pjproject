@@ -1,0 +1,55 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "c824bd0c_dde3d02f",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1808,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:43:33Z",
+      "side": 1,
+      "message": "[error] Line 1808: 🔴 With the default aggressive nomination, a controlling agent with both active and passive candidates now fails immediately when its outgoing checks fail: `is_nominating` is already true, so the branch below calls `on_ice_complete()` without waiting for an incoming passive check. The removed TCP timeout used to cover this case. Preserve the grace period when a passive pair can still be triggered, and test the default aggressive mode with mixed candidates.",
+      "revId": "6b24e4b99ee9aaf404561db59c14220f1b920bb8",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "48559039_445b4396",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 3125,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:43:33Z",
+      "side": 1,
+      "message": "[error] Line 3125: 🔴 Returning without a periodic checklist timer can leave this session pending forever. If a later incoming check creates a pair but its triggered `perform_check()` fails synchronously, `handle_incoming_check()` leaves the pair in `WAITING`; the grace timer treats it as pending and exits, and there is no periodic timer to retry or fail it. Handle triggered-check send errors or ensure the checklist timer can process them, and cover this late-arrival failure case.",
+      "revId": "6b24e4b99ee9aaf404561db59c14220f1b920bb8",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "5c361baf_7a34ba10",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 3125,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-16T18:43:33Z",
+      "side": 1,
+      "message": "[error] Line 3125: 🔴 This only starts the passive wait for non-trickle ICE. With trickle ICE, a passive/active pair is pruned from the checklist; when end-of-candidates arrives separately, `add_rcand_and_update_checklist()` returns `PJ_ENOTFOUND` because the list is empty. If end-of-candidates arrives with the candidate, trickling stops without starting the grace timer, leaving negotiation pending. Handle the empty passive checklist at end-of-candidates as well and test both signaling orders.",
+      "revId": "6b24e4b99ee9aaf404561db59c14220f1b920bb8",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
