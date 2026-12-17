@@ -49,7 +49,6 @@ pj_status_t ice_tcp_close(pj_stun_sock *sock, const pj_sockaddr *base,
                           const pj_sockaddr *peer, const pj_uint8_t *tsx_id,
                           pj_bool_t keep);
 void ice_tcp_reset(pj_stun_sock *sock);
-void ice_tcp_frame_stun(pj_stun_sock *sock);
 void ice_tcp_event(pj_ice_sess *ice, unsigned comp_id, unsigned transport_id,
                    pj_status_t status, const pj_sockaddr_t *peer,
                    const pj_uint8_t *tsx_id, pj_bool_t reset);

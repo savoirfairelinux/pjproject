@@ -644,10 +644,6 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
                                       &comp->stun[idx].sock);
         if (status != PJ_SUCCESS)
             return status;
-#if PJ_HAS_TCP
-        if (nat_cfg->conn_type == PJ_STUN_TP_TCP)
-            ice_tcp_frame_stun(comp->stun[idx].sock);
-#endif
 
         if (cand->transport == PJ_CAND_TCP_ACTIVE) {
             pj_stun_sock_info info;
@@ -749,10 +745,6 @@ static pj_status_t add_stun_and_host(pj_ice_strans *ice_st,
                                  sock_cfg, data, &comp->stun[idx].sock);
     if (status != PJ_SUCCESS)
         return status;
-#if PJ_HAS_TCP
-    if (stun_cfg->conn_type == PJ_STUN_TP_TCP)
-        ice_tcp_frame_stun(comp->stun[idx].sock);
-#endif
 
     /* Start STUN Binding resolution and add srflx candidate only if server
      * is set. When any error occur during STUN Binding resolution, let's

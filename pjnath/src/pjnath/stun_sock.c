@@ -76,6 +76,14 @@ typedef struct tcp_route {
     const pj_sockaddr_t *peer;
 } tcp_route;
 
+typedef struct udp_write
+{
+    pj_ioqueue_op_key_t  key;
+    pj_uint8_t          *packet;
+    unsigned             capacity;
+    pj_bool_t            pending;
+} udp_write;
+
 struct pj_stun_sock
 {
     char                *obj_name;      /* Log identification       */
@@ -112,10 +120,9 @@ struct pj_stun_sock
     outgoing_sock       *outgoing_socks;
     int	                 incoming_nb;
     incoming_sock       *incoming_socks;
-    pj_bool_t            ice_framing;
 #endif
     pj_ioqueue_op_key_t  send_key;      /* Default send key for app */
-    pj_ioqueue_op_key_t  int_send_key;  /* Send key for internal    */
+    udp_write           *udp_writes[8]; /* Outstanding control sends */
     pj_status_t          last_err;      /* Last error status        */
 
     pj_uint16_t          tsx_id[6];     /* .. to match STUN msg     */
@@ -698,7 +705,6 @@ PJ_DEF(pj_status_t) pj_stun_sock_create( pj_stun_config *stun_cfg,
     stun_sock->ka_timer.user_data = stun_sock;
 
     pj_ioqueue_op_key_init(&stun_sock->send_key, sizeof(stun_sock->send_key));
-    pj_ioqueue_op_key_init(&stun_sock->int_send_key, sizeof(stun_sock->int_send_key));
     status = pj_stun_sock_alloc(stun_sock);
     if (status != PJ_SUCCESS && status != PJ_EPENDING) {
         pj_stun_sock_destroy(stun_sock);
@@ -820,11 +826,13 @@ static void close_peer(pj_activesock_t *asock)
 {
     tcp_stream *stream = (tcp_stream*)pj_activesock_get_user_data(asock);
     pj_stun_sock *sock = stream->owner;
-    pj_bool_t notify = ice_tcp_cancel_writes(stream->writes, &sock->send_key);
+    pj_ioqueue_op_key_t *key = stream->writes ? stream->writes->app_key : NULL;
+    ice_tcp_cancel_writes(stream->writes, key);
     stream->closed = PJ_TRUE;
     pj_activesock_close(asock);
-    if (notify && !sock->is_destroying && sock->cb.on_data_sent)
-        sock->cb.on_data_sent(sock, NULL, -PJ_ECANCELLED);
+    if (key && !sock->is_destroying && sock->cb.on_data_sent)
+        sock->cb.on_data_sent(sock, key == &sock->send_key ? NULL : key,
+                              -PJ_ECANCELLED);
     pj_grp_lock_dec_ref(stream->lock);
 }
 
@@ -1631,26 +1639,56 @@ PJ_DEF(pj_status_t) pj_stun_sock_get_info( pj_stun_sock *stun_sock,
     return PJ_SUCCESS;
 }
 
-/* Send application data */
-#if PJ_HAS_TCP
-void ice_tcp_frame_stun(pj_stun_sock *sock)
+/* Non-cached STUN messages may be released as soon as we return. Both
+ * the session and peer send paths hold the socket group lock here.
+ */
+static pj_status_t send_udp_control(pj_stun_sock *sock, const void *pkt,
+                                    pj_size_t len, unsigned flags,
+                                    const pj_sockaddr_t *dst, unsigned addr_len)
 {
-    sock->ice_framing = PJ_TRUE;
+    udp_write *write;
+    unsigned i;
+    pj_ssize_t size;
+    pj_status_t status;
+
+    if (len > 65535)
+        return PJ_ETOOBIG;
+    for (i=0; i<PJ_ARRAY_SIZE(sock->udp_writes); ++i) {
+        if (!sock->udp_writes[i] || !sock->udp_writes[i]->pending)
+            break;
+    }
+    if (i == PJ_ARRAY_SIZE(sock->udp_writes))
+        return PJ_ETOOMANY;
+    write = sock->udp_writes[i];
+    if (!write)
+        sock->udp_writes[i] = write = PJ_POOL_ZALLOC_T(sock->pool, udp_write);
+    if (!write->packet || write->capacity < len) {
+        unsigned capacity = 256;
+        while (capacity < len)
+            capacity *= 2;
+        write->packet = pj_pool_alloc(sock->pool, capacity);
+        write->capacity = capacity;
+    }
+    pj_memcpy(write->packet, pkt, len);
+    pj_ioqueue_op_key_init(&write->key, sizeof(write->key));
+    write->pending = PJ_TRUE;
+    size = (pj_ssize_t)len;
+    status = pj_activesock_sendto(sock->active_sock, &write->key,
+                                  write->packet, &size, flags, dst, addr_len);
+    if (status != PJ_EPENDING)
+        write->pending = PJ_FALSE;
+    return status;
 }
 
+#if PJ_HAS_TCP
 static pj_status_t send_peer(pj_activesock_t *asock, pj_ioqueue_op_key_t *key,
                              const void *pkt, unsigned len, unsigned flags)
 {
     tcp_stream *stream = pj_activesock_get_user_data(asock);
-    pj_ssize_t size = len;
     if (stream->closed)
         return PJ_EINVALIDOP;
-    if (stream->owner->ice_framing) {
-        return ice_tcp_send_frame(&stream->writes, stream->pool, asock, key,
-                                  pkt, len, flags,
-                                  key != &stream->owner->int_send_key);
-    }
-    return pj_activesock_send(asock, key, pkt, &size, flags);
+    return ice_tcp_send_frame(&stream->writes, stream->pool, asock, key,
+                              pkt, len, flags, key != NULL);
 }
 #endif
 
@@ -1663,7 +1701,6 @@ static pj_status_t stun_sock_sendto( pj_stun_sock *stun_sock,
                                      unsigned addr_len,
                                      pj_bool_t call_cb)
 {
-    pj_ssize_t size;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(stun_sock && pkt && dst_addr && addr_len, PJ_EINVAL);
@@ -1678,13 +1715,18 @@ static pj_status_t stun_sock_sendto( pj_stun_sock *stun_sock,
         return PJ_EINVALIDOP;
     }
 
-    if (send_key==NULL)
-        send_key = call_cb ? &stun_sock->send_key : &stun_sock->int_send_key;
+    if (!send_key && call_cb)
+        send_key = &stun_sock->send_key;
 
-    size = pkt_len;
     if (stun_sock->conn_type == PJ_STUN_TP_UDP) {
-	status = pj_activesock_sendto(stun_sock->active_sock, send_key,
-				      pkt, &size, flag, dst_addr, addr_len);
+        if (call_cb) {
+            pj_ssize_t size = pkt_len;
+            status = pj_activesock_sendto(stun_sock->active_sock, send_key,
+                                          pkt, &size, flag, dst_addr, addr_len);
+        } else {
+            status = send_udp_control(stun_sock, pkt, pkt_len, flag,
+                                      dst_addr, addr_len);
+        }
 #if PJ_HAS_TCP
     } else if (!call_cb && stun_sock->route.sock &&
                pj_sockaddr_cmp(stun_sock->route.peer, dst_addr) == 0)
@@ -2137,7 +2179,6 @@ static pj_status_t sess_on_send_msg(pj_stun_session *sess,
                                     unsigned addr_len)
 {
     pj_stun_sock *stun_sock;
-    pj_ssize_t size;
 
     stun_sock = (pj_stun_sock *) pj_stun_session_get_user_data(sess);
     if (!stun_sock || stun_sock->is_destroying || !stun_sock->active_sock) {
@@ -2150,14 +2191,13 @@ static pj_status_t sess_on_send_msg(pj_stun_session *sess,
     pj_assert(token==INTERNAL_MSG_TOKEN);
     PJ_UNUSED_ARG(token);
 
-    size = pkt_size;
     if (stun_sock->conn_type == PJ_STUN_TP_UDP) {
-        return pj_activesock_sendto(stun_sock->active_sock,
-                                     &stun_sock->int_send_key, pkt, &size, 0,
-                                     dst_addr, addr_len);
+        return send_udp_control(stun_sock, pkt, pkt_size, 0, dst_addr,
+                                addr_len);
     }
 #if PJ_HAS_TCP
     if (stun_sock->srv_sock) {
+        pj_ssize_t size = (pj_ssize_t)pkt_size;
         return pj_activesock_send(stun_sock->srv_sock,
                                    &stun_sock->srv_send_key, pkt, &size, 0);
     }
@@ -2335,11 +2375,8 @@ static pj_bool_t on_peer_sent(pj_activesock_t *asock,
     pj_bool_t alive = PJ_TRUE;
 
     pj_grp_lock_acquire(sock->grp_lock);
-    if (sock->ice_framing)
-        key = ice_tcp_sent(asock, key, &sent);
-    if (key && !sock->is_destroying && key != &sock->int_send_key &&
-        sock->cb.on_data_sent)
-    {
+    key = ice_tcp_sent(asock, key, &sent);
+    if (key && !sock->is_destroying && sock->cb.on_data_sent) {
         alive = sock->cb.on_data_sent(sock, key == &sock->send_key ? NULL :
                                       key, sent);
     }
@@ -2355,36 +2392,32 @@ static pj_bool_t on_data_sent(pj_activesock_t *asock,
                               pj_ssize_t sent)
 {
     pj_stun_sock *stun_sock;
+    unsigned i;
+    pj_bool_t alive = PJ_TRUE;
 
     stun_sock = (pj_stun_sock*) pj_activesock_get_user_data(asock);
     if (!stun_sock)
         return PJ_FALSE;
 
-    /* Don't report to callback if this is internal message */
-    if (send_key == &stun_sock->int_send_key) {
-        return PJ_TRUE;
+    pj_grp_lock_acquire(stun_sock->grp_lock);
+    for (i=0; i<PJ_ARRAY_SIZE(stun_sock->udp_writes); ++i) {
+        udp_write *write = stun_sock->udp_writes[i];
+        if (!write)
+            break;
+        if (send_key == &write->key) {
+            write->pending = PJ_FALSE;
+            pj_grp_lock_release(stun_sock->grp_lock);
+            return PJ_TRUE;
+        }
     }
 
-    /* Report to callback */
-    if (stun_sock->cb.on_data_sent) {
-        pj_bool_t ret;
-
-        pj_grp_lock_acquire(stun_sock->grp_lock);
-
-        /* If app gives NULL send_key in sendto() function, then give
-         * NULL in the callback too
-         */
+    if (!stun_sock->is_destroying && stun_sock->cb.on_data_sent) {
         if (send_key == &stun_sock->send_key)
             send_key = NULL;
-
-        /* Call callback */
-        ret = (*stun_sock->cb.on_data_sent)(stun_sock, send_key, sent);
-
-        pj_grp_lock_release(stun_sock->grp_lock);
-        return ret;
+        alive = stun_sock->cb.on_data_sent(stun_sock, send_key, sent);
     }
-
-    return PJ_TRUE;
+    pj_grp_lock_release(stun_sock->grp_lock);
+    return alive;
 }
 
 pj_stun_session* pj_stun_sock_get_session(pj_stun_sock *stun_sock)

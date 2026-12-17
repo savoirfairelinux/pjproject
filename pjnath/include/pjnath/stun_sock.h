@@ -45,7 +45,12 @@ PJ_BEGIN_DECL
  * The STUN transport provides asynchronous STUN Binding discovery over
  * UDP and TCP. It has the following features:
  *
- *  - API to send and receive UDP packets
+ *  - API to send and receive UDP datagrams and framed TCP peer packets.
+ *    TCP peer connections use RFC 4571: the transport adds a two-byte
+ *    network-order payload length on send and removes it on receive.
+ *    Applications supply unframed payloads of at most 65535 bytes.
+ *    Null frames are ignored. The separate TCP connection to a STUN
+ *    server uses native STUN messages, without the peer length prefix.
  *
  *  - multiplex STUN and non-STUN incoming packets and distinguish between
  *    STUN responses that belong to internal requests with application data
@@ -139,7 +144,8 @@ typedef struct pj_stun_sock_cb
      * @param send_key  The send operation key that was given in
      *                  #pj_stun_sock_sendto().
      * @param sent      If value is positive non-zero it indicates the
-     *                  number of data sent. When the value is negative,
+     *                  number of payload bytes sent, excluding any TCP
+     *                  framing. When the value is negative,
      *                  it contains the error code which can be retrieved
      *                  by negating the value (i.e. status=-sent).
      *
@@ -522,8 +528,10 @@ PJ_DECL(pj_status_t) pj_stun_sock_get_info(pj_stun_sock *stun_sock,
 
 
 /**
- * Send a data to the specified address. This function may complete
- * asynchronously and in this case \a on_data_sent() will be called.
+ * Send a packet to the specified address. TCP requires an established peer
+ * connection and adds RFC 4571 framing. If the send completes asynchronously,
+ * \a on_data_sent() will be called. Keep the send key and, for UDP, the
+ * packet buffer valid until completion.
  *
  * @param stun_sock     The STUN transport instance.
  * @param send_key      Optional send key for sending the packet down to
@@ -549,9 +557,10 @@ PJ_DECL(pj_status_t) pj_stun_sock_sendto(pj_stun_sock *stun_sock,
                                          const pj_sockaddr_t *dst_addr,
                                          unsigned addr_len);
 /**
- * Send data to the specified address. This function may complete
- * asynchronously and in this case \a on_data_sent() will optionally
- * be called depending on the value of \a call_cb.
+ * Send a packet as in #pj_stun_sock_sendto(), optionally suppressing the
+ * completion callback. When \a call_cb is PJ_FALSE, the transport copies
+ * the payload before returning, even for an asynchronous send. If all
+ * control send buffers are busy, the call returns PJ_ETOOMANY.
  *
  * @param stun_sock     The STUN transport instance.
  * @param call_cb       Specifies whether \a on_data_sent should be called

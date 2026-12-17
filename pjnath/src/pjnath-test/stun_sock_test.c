@@ -300,6 +300,129 @@ static void handle_events(pj_stun_config *cfg, unsigned msec_delay)
     pj_ioqueue_poll(cfg->ioqueue, &delay);
 }
 
+struct peer_test
+{
+    pj_sockaddr          peer;
+    pj_ioqueue_op_key_t  key;
+    unsigned             received;
+    unsigned             sent;
+    pj_bool_t            failed;
+};
+
+static pj_bool_t peer_status(pj_stun_sock *sock, pj_stun_sock_op op,
+                             pj_status_t status)
+{
+    PJ_UNUSED_ARG(sock);
+    PJ_UNUSED_ARG(op);
+    return status == PJ_SUCCESS;
+}
+
+static pj_bool_t peer_received(pj_stun_sock *sock, void *pkt, unsigned len,
+                               const pj_sockaddr_t *src, unsigned addr_len)
+{
+    struct peer_test *test = pj_stun_sock_get_user_data(sock);
+    pj_uint8_t expected[4];
+
+    PJ_UNUSED_ARG(addr_len);
+    pj_memset(expected, ++test->received, sizeof(expected));
+    if (len != sizeof(expected) || pj_memcmp(pkt, expected, len))
+        test->failed = PJ_TRUE;
+    pj_sockaddr_cp(&test->peer, src);
+    return PJ_TRUE;
+}
+
+static pj_bool_t peer_sent(pj_stun_sock *sock, pj_ioqueue_op_key_t *key,
+                           pj_ssize_t sent)
+{
+    struct peer_test *test = pj_stun_sock_get_user_data(sock);
+    if (key != &test->key || sent != 4)
+        test->failed = PJ_TRUE;
+    ++test->sent;
+    return PJ_TRUE;
+}
+
+/* Use only the public peer API. Alternate directions and reuse the control
+ * buffer immediately, before polling any pending writes.
+ */
+static int peer_send_test(pj_stun_config *cfg, pj_stun_tp_type tp)
+{
+    struct peer_test test;
+    pj_stun_sock *sock[2] = {NULL, NULL};
+    pj_stun_sock_cfg scfg;
+    pj_stun_sock_cb cb;
+    pj_stun_sock_info info;
+    pj_str_t ip = pj_str("127.0.0.1");
+    unsigned i, round, expected_sent = 0;
+    pj_status_t status;
+    int ret = 0;
+
+    pj_bzero(&test, sizeof(test));
+    pj_ioqueue_op_key_init(&test.key, sizeof(test.key));
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_status = &peer_status;
+    cb.on_rx_data = &peer_received;
+    cb.on_data_sent = &peer_sent;
+    pj_stun_sock_cfg_default(&scfg);
+    PJ_TEST_SUCCESS(pj_sockaddr_init(pj_AF_INET(), &scfg.bound_addr, &ip, 0),
+                    NULL, return -960);
+    for (i=0; i<2; ++i) {
+        PJ_TEST_SUCCESS(pj_stun_sock_create(cfg, NULL, pj_AF_INET(), tp,
+                                            &cb, &scfg, &test, &sock[i]),
+                        NULL, {ret = -961; goto done;});
+    }
+    PJ_TEST_SUCCESS(pj_stun_sock_get_info(sock[1], &info),
+                    NULL, {ret = -962; goto done;});
+    test.peer = info.bound_addr;
+#if PJ_HAS_TCP
+    if (tp == PJ_STUN_TP_TCP) {
+        status = pj_stun_sock_connect_active(sock[0], &test.peer, pj_AF_INET());
+        PJ_TEST_TRUE(status == PJ_SUCCESS || status == PJ_EPENDING,
+                     NULL, {ret = -963; goto done;});
+    }
+#endif
+
+    for (round=0; round<10; ++round) {
+        pj_stun_sock *sender = sock[round % 2];
+        pj_uint8_t app[4], control[4];
+        unsigned addr_len = pj_sockaddr_get_len(&test.peer);
+
+        pj_memset(app, 3*round+1, sizeof(app));
+        for (i=0; i<100; ++i) {
+            status = pj_stun_sock_sendto(sender, &test.key, app, sizeof(app),
+                                         0, &test.peer, addr_len);
+            if (status != PJ_ENOTFOUND || round)
+                break;
+            handle_events(cfg, 50); /* TCP connect still pending */
+        }
+        PJ_TEST_TRUE(status == PJ_SUCCESS || status == PJ_EPENDING,
+                     NULL, {ret = -964; goto done;});
+        if (status == PJ_EPENDING)
+            ++expected_sent;
+        for (i=2; i<=3; ++i) {
+            pj_memset(control, 3*round+i, sizeof(control));
+            status = pj_stun_sock_sendto2(sender, PJ_FALSE, control,
+                                           sizeof(control), 0, &test.peer,
+                                           addr_len);
+            PJ_TEST_TRUE(status == PJ_SUCCESS || status == PJ_EPENDING,
+                         NULL, {ret = -965; goto done;});
+        }
+        pj_bzero(control, sizeof(control));
+        for (i=0; i<100 && (test.received < 3*(round+1) ||
+                            test.sent < expected_sent); ++i)
+            handle_events(cfg, 50);
+        PJ_TEST_TRUE(!test.failed && test.received == 3*(round+1) &&
+                     test.sent == expected_sent,
+                     NULL, {ret = -966; goto done;});
+    }
+
+done:
+    for (i=0; i<2; ++i) {
+        if (sock[i])
+            pj_stun_sock_destroy(sock[i]);
+    }
+    return ret;
+}
+
 #if PJ_HAS_TCP
 static pj_bool_t tcp_readable(pj_stun_config *cfg, pj_sock_t fd)
 {
@@ -1359,7 +1482,9 @@ int stun_sock_test(void)
         return -11;
 
     DO_TEST(alloc_failure_test(&app_sess.stun_cfg));
+    DO_TEST(peer_send_test(&app_sess.stun_cfg, PJ_STUN_TP_UDP));
 #if PJ_HAS_TCP
+    DO_TEST(peer_send_test(&app_sess.stun_cfg, PJ_STUN_TP_TCP));
     DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_BINDING));
     DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_ICE_ACTIVE));
     DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_EARLY_EOF));

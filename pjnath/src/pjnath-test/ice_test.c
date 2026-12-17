@@ -3296,7 +3296,6 @@ static int tcp_same_path_run(void)
         rc = -11; goto done;
     }
     pj_bzero(&path, sizeof(path));
-    ice_tcp_frame_stun(client);
     path.base = cfg.bound_addr;
     path.notify = &tcp_test_notify;
     for (i=0; i<2; ++i) {
