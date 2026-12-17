@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "e85530c0_ce823988",
+        "filename": "CMakeLists.txt",
+        "patchSetId": 1
+      },
+      "lineNbr": 740,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:23:19Z",
+      "side": 1,
+      "message": "[error] Line 740: 🔴 The ABI naming is applied only to `install_targets`, excluding the bundled shared dependencies. For example, `pj_srtp` is still installed with SONAME `libsrtp.so` and itself links `pjlib`; if an older CMake-built PJPROJECT is already loaded, the loader can reuse its `libsrtp.so` for this fork, bringing in the old pjlib ABI despite the new main-library SONAMEs. Apply ABI-qualified names/versions to the bundled shared targets too, and propagate them to their exports and pkg-config metadata.",
+      "revId": "15abdf8732408e844f0253da1c5b45cbb3024695",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "7231bc0f_e6e9ca8f",
+        "filename": "version.mak",
+        "patchSetId": 1
+      },
+      "lineNbr": 18,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:23:19Z",
+      "side": 1,
+      "message": "[error] Line 18: 🔴 The GNU Make Android shared build still emits names and DT_NEEDED entries such as `libpj.so.21801` (`build/rules.mak`), but Android packages native libraries ending in `.so`, not `.so.21801`. Consequently these dependencies are not packaged normally and consumers fail to load. Qualify the basename instead (for example `libpj-21801.so`) in the Make build as well, updating its link and install lists.",
+      "revId": "15abdf8732408e844f0253da1c5b45cbb3024695",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
