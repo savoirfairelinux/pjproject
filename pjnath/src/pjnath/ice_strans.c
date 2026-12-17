@@ -117,7 +117,7 @@ static pj_status_t ice_wait_tcp_connection(pj_ice_sess *ice,
 
 static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice,
 					    unsigned check_id);
-static void close_tcp_peers(pj_ice_strans *ice_st, pj_bool_t keep_selected);
+static void close_unselected_tcp_peers(pj_ice_strans *ice_st);
 #endif
 
 
@@ -1534,6 +1534,29 @@ PJ_DEF(pj_status_t) pj_ice_strans_set_options(pj_ice_strans *ice_st,
     return PJ_SUCCESS;
 }
 
+/* Cancel peer sends while their sockets can still report completion. */
+static void reset_component_peers(pj_ice_strans_comp *comp)
+{
+    const pj_ice_strans_cfg *cfg = &comp->ice_st->cfg;
+    unsigned i;
+
+    for (i=0; i<cfg->turn_tp_cnt; ++i) {
+        pj_turn_sock *turn = comp->turn[i].sock;
+        if (!turn)
+            continue;
+        ice_turn_cancel_relay_writes(turn);
+        if (cfg->turn_tp[i].alloc_param.peer_conn_type == PJ_TURN_TP_TCP)
+            ice_tcp_reset_turn(turn);
+    }
+#if PJ_HAS_TCP
+    for (i=0; i<cfg->stun_tp_cnt; ++i) {
+        pj_stun_sock *sock = comp->stun[i].sock;
+        if (sock && cfg->stun_tp[i].conn_type == PJ_STUN_TP_TCP)
+            ice_tcp_reset(sock);
+    }
+#endif
+}
+
 /*
  * Update number of components of the ICE stream transport.
  */
@@ -1555,7 +1578,7 @@ PJ_DEF(pj_status_t) pj_ice_strans_update_comp_cnt( pj_ice_strans *ice_st,
         pj_ice_strans_comp *comp = ice_st->comp[i];
         unsigned j;
 
-        /* Destroy the component */
+        reset_component_peers(comp);
         for (j = 0; j < ice_st->cfg.stun_tp_cnt; ++j) {
             if (comp->stun[j].sock) {
                 pj_stun_sock_destroy(comp->stun[j].sock);
@@ -1564,7 +1587,6 @@ PJ_DEF(pj_status_t) pj_ice_strans_update_comp_cnt( pj_ice_strans *ice_st,
         }
         for (j = 0; j < ice_st->cfg.turn_tp_cnt; ++j) {
             if (comp->turn[j].sock) {
-                ice_turn_cancel_relay_writes(comp->turn[j].sock);
                 pj_turn_sock_destroy(comp->turn[j].sock);
                 comp->turn[j].sock = NULL;
             }
@@ -2136,10 +2158,8 @@ PJ_DEF(pj_status_t) pj_ice_strans_stop_ice(pj_ice_strans *ice_st)
                 if (sock)
                     pj_turn_sock_clear_permissions(sock);
             }
+            reset_component_peers(ice_st->comp[i]);
         }
-#if PJ_HAS_TCP
-        close_tcp_peers(ice_st, PJ_FALSE);
-#endif
         if (ice_st->cancelled_sends)
             ice_st->is_pending = PJ_FALSE;
         cancelled += ice_st->cancelled_sends;
@@ -2515,7 +2535,7 @@ static void on_ice_complete(pj_ice_sess *ice, pj_status_t status)
 
 #if PJ_HAS_TCP
     if (status == PJ_SUCCESS)
-        close_tcp_peers(ice_st, PJ_TRUE);
+        close_unselected_tcp_peers(ice_st);
 #endif
     if (cb.on_ice_complete) {
         if (status != PJ_SUCCESS) {
@@ -2809,36 +2829,19 @@ static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice, unsigned id)
                          PJ_FALSE, 0);
 }
 
-static void close_tcp_peers(pj_ice_strans *ice_st, pj_bool_t keep_selected)
+static void close_unselected_tcp_peers(pj_ice_strans *ice_st)
 {
     unsigned i, j;
 
-    /* Gathered sockets and allocations outlive the ICE session. */
     for (i=0; i<ice_st->comp_cnt; ++i) {
-        const pj_ice_sess_check *pair = keep_selected ?
-            pj_ice_strans_get_valid_pair(ice_st, i+1) : NULL;
+        const pj_ice_sess_check *pair =
+            pj_ice_strans_get_valid_pair(ice_st, i+1);
 
-        if (!keep_selected) {
-            for (j=0; j<ice_st->cfg.turn_tp_cnt; ++j) {
-                pj_turn_sock *turn = ice_st->comp[i]->turn[j].sock;
-                if (!turn)
-                    continue;
-                ice_turn_cancel_relay_writes(turn);
-                if (ice_st->cfg.turn_tp[j].alloc_param.peer_conn_type ==
-                    PJ_TURN_TP_TCP)
-                {
-                    ice_tcp_reset_turn(turn);
-                }
-            }
-        }
         for (j=0; j<ice_st->cfg.stun_tp_cnt; ++j) {
             pj_stun_sock *sock = ice_st->comp[i]->stun[j].sock;
             if (!sock || ice_st->cfg.stun_tp[j].conn_type != PJ_STUN_TP_TCP)
                 continue;
-            if (!keep_selected) {
-                ice_tcp_reset(sock);
-            } else if (pair && pair->lcand->transport_id ==
-                               CREATE_TP_ID(TP_STUN, j)) {
+            if (pair && pair->lcand->transport_id == CREATE_TP_ID(TP_STUN, j)) {
                 ice_tcp_close(sock, &pair->lcand->base_addr,
                               &pair->rcand->addr, NULL, PJ_TRUE, pair->tcp_id);
             } else {

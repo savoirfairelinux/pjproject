@@ -687,6 +687,7 @@ struct send_queue_test
     pj_status_t init_status;
     unsigned    sent_cnt;
     unsigned    cancelled_cnt;
+    unsigned    connected;
 };
 
 static void queue_test_on_complete(pj_ice_strans *ice_st,
@@ -714,18 +715,31 @@ static void queue_test_on_data_sent(pj_ice_strans *ice_st, pj_ssize_t sent)
         ++test->cancelled_cnt;
 }
 
-int ice_send_queue_test(void)
+static void queue_test_on_rx_data(pj_ice_strans *ice_st, unsigned comp_id,
+                                  void *pkt, pj_size_t size,
+                                  const pj_sockaddr_t *src, unsigned addr_len)
+{
+    struct send_queue_test *test = pj_ice_strans_get_user_data(ice_st);
+    PJ_UNUSED_ARG(pkt);
+    PJ_UNUSED_ARG(size);
+    PJ_UNUSED_ARG(src);
+    PJ_UNUSED_ARG(addr_len);
+    test->connected |= 1u << (comp_id-1);
+}
+
+static int send_queue_test_run(pj_stun_tp_type tp)
 {
     app_sess_t app_sess;
     struct send_queue_test test;
     pj_ice_strans_cfg cfg;
     pj_ice_strans_cb cb;
     pj_ice_strans *ice = NULL;
-    pj_sockaddr dst;
+    pj_sockaddr dst, rtcp_dst;
     pj_str_t dst_ip = pj_str((char *)"127.0.0.1");
     char small[32] = "first packet";
     char large[128] = "retried packet";
     pj_sock_t receiver = PJ_INVALID_SOCKET;
+    pj_sock_t rtcp = PJ_INVALID_SOCKET;
     int addr_len = sizeof(dst);
     pj_time_val deadline;
     pj_status_t status;
@@ -741,12 +755,21 @@ int ice_send_queue_test(void)
     cfg.stun_tp_cnt = 1;
     pj_ice_strans_stun_cfg_default(&cfg.stun_tp[0]);
     cfg.stun_tp[0].af = pj_AF_INET();
+    cfg.stun_tp[0].conn_type = tp;
+    cfg.stun_tp[0].loop_addr = PJ_TRUE;
+    if (pj_sockaddr_init(pj_AF_INET(), &cfg.stun_tp[0].cfg.bound_addr,
+                         &dst_ip, 0))
+    {
+        rc = -922;
+        goto on_return;
+    }
     cfg.num_send_buf = 4;
     cfg.send_buf_size = sizeof(small);
 
     pj_bzero(&cb, sizeof(cb));
     cb.on_ice_complete = &queue_test_on_complete;
     cb.on_data_sent = &queue_test_on_data_sent;
+    cb.on_rx_data = &queue_test_on_rx_data;
     status = pj_ice_strans_create("queue", &cfg, 2, &test, &cb, &ice);
     if (status != PJ_SUCCESS) {
         rc = -911;
@@ -770,12 +793,42 @@ int ice_send_queue_test(void)
         goto on_return;
     }
 
-    pj_sockaddr_init(pj_AF_INET(), &dst, &dst_ip, 0);
-    if (pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &receiver) ||
-        pj_sock_bind(receiver, &dst, pj_sockaddr_get_len(&dst)) ||
-        pj_sock_getsockname(receiver, &dst, &addr_len)) {
-        rc = -914;
-        goto on_return;
+    if (tp == PJ_STUN_TP_UDP) {
+        dst = cfg.stun_tp[0].cfg.bound_addr;
+        if (pj_sock_socket(pj_AF_INET(), pj_SOCK_DGRAM(), 0, &receiver) ||
+            pj_sock_bind(receiver, &dst, pj_sockaddr_get_len(&dst)) ||
+            pj_sock_getsockname(receiver, &dst, &addr_len)) {
+            rc = -914;
+            goto on_return;
+        }
+        rtcp_dst = dst;
+#if PJ_HAS_TCP
+    } else {
+        unsigned i;
+        /* Receive a frame on each passive socket before queueing writes. */
+        for (i=0; i<2; ++i) {
+            pj_ice_sess_cand cand;
+            pj_sock_t *fd = i ? &rtcp : &receiver;
+            pj_ssize_t len = 3;
+            addr_len = sizeof(dst);
+            if (pj_ice_strans_get_def_cand(ice, i+1, &cand) ||
+                pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0, fd) ||
+                pj_sock_connect(*fd, &cand.addr,
+                                pj_sockaddr_get_len(&cand.addr)) ||
+                pj_sock_getsockname(*fd, i ? &rtcp_dst : &dst, &addr_len) ||
+                pj_sock_send(*fd, "\0\1x", &len, 0) || len != 3)
+            {
+                rc = -923;
+                goto on_return;
+            }
+        }
+        for (i=0; i<100 && test.connected != 3; ++i)
+            poll_events(&app_sess.stun_cfg, 20, PJ_FALSE);
+        if (test.connected != 3) {
+            rc = -924;
+            goto on_return;
+        }
+#endif
     }
     status = pj_ice_strans_sendto2(ice, 1, small, sizeof(small),
                                    &dst, pj_sockaddr_get_len(&dst));
@@ -823,8 +876,9 @@ int ice_send_queue_test(void)
     {
         unsigned i;
         for (i=0; i<4; ++i) {
+            pj_sockaddr *peer = i%2 ? &dst : &rtcp_dst;
             status = pj_ice_strans_sendto2(ice, 2-(i%2), small, sizeof(small),
-                                           &dst, pj_sockaddr_get_len(&dst));
+                                           peer, pj_sockaddr_get_len(peer));
             if (status != PJ_EPENDING) {
                 rc = -919;
                 goto on_return;
@@ -845,7 +899,19 @@ on_return:
         pj_ice_strans_destroy(ice);
     if (receiver != PJ_INVALID_SOCKET)
         pj_sock_close(receiver);
+    if (rtcp != PJ_INVALID_SOCKET)
+        pj_sock_close(rtcp);
     destroy_stun_config(&app_sess);
+    return rc;
+}
+
+int ice_send_queue_test(void)
+{
+    int rc = send_queue_test_run(PJ_STUN_TP_UDP);
+#if PJ_HAS_TCP
+    if (!rc)
+        rc = send_queue_test_run(PJ_STUN_TP_TCP);
+#endif
     return rc;
 }
 #endif
