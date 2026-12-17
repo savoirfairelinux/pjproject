@@ -83,6 +83,29 @@ static pj_bool_t alloc_on_data_recvfrom(pj_activesock_t *asock,
                                        int addr_len,
                                        pj_status_t status);
 
+/* Two clients can issue requests in the same poll. Retain a distinct key
+ * and packet for each reply until the test socket is closed.
+ */
+static pj_status_t send_datagram(test_server *srv, pj_activesock_t *sock,
+                                 const void *data, pj_ssize_t len,
+                                 const pj_sockaddr_t *dst_addr)
+{
+    pj_ioqueue_op_key_t *key;
+    void *packet;
+    pj_status_t status;
+
+    pj_mutex_lock(srv->tx_mutex);
+    key = PJ_POOL_ZALLOC_T(srv->pool, pj_ioqueue_op_key_t);
+    packet = pj_pool_alloc(srv->pool, len);
+    pj_mutex_unlock(srv->tx_mutex);
+    pj_memcpy(packet, data, len);
+    status = pj_activesock_sendto(sock, key, packet, &len, 0, dst_addr,
+                                  pj_sockaddr_get_len(dst_addr));
+    if (status != PJ_SUCCESS && status != PJ_EPENDING)
+        PJ_PERROR(1,(THIS_FILE, status, "Test server send failed"));
+    return status;
+}
+
 static pj_status_t test_host_addr(pj_bool_t use_ipv6, pj_sockaddr *addr)
 {
     pj_status_t status = pj_gethostip(GET_AF(use_ipv6), addr);
@@ -116,6 +139,11 @@ pj_status_t create_test_server(pj_stun_config *stun_cfg,
     pool = pj_pool_create(stun_cfg->pf, THIS_FILE, 512, 512, NULL);
     test_srv = (test_server*) PJ_POOL_ZALLOC_T(pool, test_server);
     test_srv->pool = pool;
+    status = pj_mutex_create_simple(pool, "test-tx", &test_srv->tx_mutex);
+    if (status != PJ_SUCCESS) {
+        pj_pool_release(pool);
+        RETURN_ERROR(status);
+    }
     test_srv->flags = flags;
     test_srv->stun_cfg = stun_cfg;
 
@@ -458,6 +486,7 @@ void destroy_test_server(test_server *test_srv)
         test_srv->dns_server = NULL;
     }
 
+    pj_mutex_destroy(test_srv->tx_mutex);
     pj_pool_safe_release(&test_srv->pool);
 }
 
@@ -505,8 +534,7 @@ send_pkt:
         goto on_return;
 
     len = size;
-    status = pj_activesock_sendto(asock, &test_srv->send_key, data, &len,
-                                  0, src_addr, addr_len);
+    status = send_datagram(test_srv, asock, data, len, src_addr);
 
 on_return:
     pj_pool_release(pool);
@@ -748,10 +776,7 @@ static pj_bool_t turn_on_data_read(test_server *test_srv,
         PJ_LOG(5,(THIS_FILE, "Relaying %d bytes data from client %s to peer %s",
                               cd.length, client_info, peer_info));
         sent = cd.length;
-        pj_activesock_sendto(alloc->sock, &alloc->send_key,
-                             pcd+1, &sent, 0,
-                             &alloc->perm[j],
-                             pj_sockaddr_get_len(&alloc->perm[j]));
+        send_datagram(test_srv, alloc->sock, pcd+1, sent, &alloc->perm[j]);
 
         /* Done */
         goto on_return;
@@ -973,10 +998,8 @@ static pj_bool_t turn_on_data_read(test_server *test_srv,
                               da->length, client_info, peer_info, alloc->perm_cnt));
 
                     sent = da->length;
-                    pj_activesock_sendto(alloc->sock, &alloc->send_key,
-                                         da->data, &sent, 0,
-                                         &pa->sockaddr,
-                                         pj_sockaddr_get_len(&pa->sockaddr));
+                    send_datagram(test_srv, alloc->sock, da->data, sent,
+                                  &pa->sockaddr);
                 }
             } else {
                 PJ_LOG(1,(THIS_FILE, "Invalid Send Indication from %s", client_info));
@@ -1099,9 +1122,8 @@ send_pkt:
             break;
 #endif
         default:
-            status = pj_activesock_sendto(test_srv->turn_sock, 
-                                          &test_srv->send_key, data, 
-                                          &len, 0, src_addr, addr_len);     
+            status = send_datagram(test_srv, test_srv->turn_sock,
+                                   data, len, src_addr);
         }
 
         /* Send the second ChannelData on its own. It needs its own buffer and
@@ -1304,9 +1326,8 @@ static pj_bool_t alloc_on_data_recvfrom(pj_activesock_t *asock,
     PJ_LOG(5,("", "Forwarding %lu bytes data from peer %s to client %s", 
                    (unsigned long)sent, peer_info, client_info));
 
-    pj_activesock_sendto(alloc->test_srv->turn_sock, &alloc->send_key, buffer,
-                         &sent, 0, &alloc->client_addr,
-                         pj_sockaddr_get_len(&alloc->client_addr));
+    send_datagram(alloc->test_srv, alloc->test_srv->turn_sock,
+                  buffer, sent, &alloc->client_addr);
 
     return PJ_TRUE;
 }
