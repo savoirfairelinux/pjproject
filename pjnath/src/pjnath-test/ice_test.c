@@ -3211,6 +3211,30 @@ static int tcp_completion_run(pj_bool_t fail_nomination)
     {
         rc = -34; goto done;
     }
+    /* Before nomination completes the peer can still be using another
+     * validated connection to the same endpoint. */
+    {
+        pj_ice_sess_checklist *valid = &a.ice->valid_list;
+        ice_tcp_input input;
+        char data[] = "early";
+        pj_status_t status;
+
+        if (valid->count != 1) {
+            rc = -39; goto done;
+        }
+        pj_bzero(&input, sizeof(input));
+        input.id = 2;
+        valid->checks[1] = valid->checks[0];
+        valid->checks[1].tcp_id = input.id;
+        ++valid->count;
+        status = ice_sess_rx_pkt(a.ice, 1, WVP_TP_ID, data, sizeof(data),
+                                 &b.addr, pj_sockaddr_get_len(&b.addr),
+                                 &input);
+        --valid->count;
+        if (status != PJ_SUCCESS) {
+            rc = -40; goto done;
+        }
+    }
     ice_sess_on_peer_connection(a.ice, WVP_TP_ID,
                                 fail_nomination ? PJ_ETIMEDOUT : PJ_SUCCESS,
                                 &b.addr);

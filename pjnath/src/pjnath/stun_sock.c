@@ -1699,10 +1699,25 @@ static pj_status_t send_peer(pj_activesock_t *asock, pj_ioqueue_op_key_t *key,
                              const void *pkt, unsigned len, unsigned flags)
 {
     tcp_stream *stream = pj_activesock_get_user_data(asock);
+    pj_status_t status;
+
     if (stream->closed)
         return PJ_EINVALIDOP;
-    return ice_tcp_send_frame(&stream->writes, stream->pool, asock, key,
-                              pkt, len, flags, key != NULL);
+    status = ice_tcp_send_frame(&stream->writes, stream->pool, asock, key,
+                                pkt, len, flags, key != NULL);
+    if (status >= PJ_ERRNO_START_SYS && status < PJ_ERRNO_START_USER) {
+        pj_stun_sock *sock = stream->owner;
+        int i;
+
+        for (i=0; i<=sock->outgoing_nb; ++i) {
+            outgoing_sock *os = &sock->outgoing_socks[i];
+            if (os->sock == asock && os->path) {
+                close_outgoing(os);
+                break;
+            }
+        }
+    }
+    return status;
 }
 #endif
 
@@ -1751,19 +1766,6 @@ static pj_status_t stun_sock_sendto( pj_stun_sock *stun_sock,
          * triggered it, even with another path to the same destination.
          */
         status = send_peer(asock, send_key, pkt, pkt_len, flag);
-        if (status != PJ_SUCCESS && status != PJ_EPENDING &&
-            status != PJ_EBUSY)
-        {
-            int i;
-
-            for (i=0; i<=stun_sock->outgoing_nb; ++i) {
-                outgoing_sock *os = &stun_sock->outgoing_socks[i];
-                if (os->sock == asock && os->path) {
-                    close_outgoing(os);
-                    break;
-                }
-            }
-        }
 #endif
     } else {
 #if PJ_HAS_TCP

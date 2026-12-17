@@ -595,14 +595,6 @@ typedef struct pj_ice_sess_cb
                              unsigned dst_addr_len,
                              pj_bool_t app_data);
 
-    /** Send on a specific direct TCP connection, not just to a peer
-     * address. Used by the ICE stream transport for established paths.
-     */
-    pj_status_t (*on_tx_tcp)(pj_ice_sess *ice, unsigned comp_id,
-                             unsigned transport_id, unsigned tcp_id,
-                             const void *pkt, pj_size_t size,
-                             pj_bool_t app_data);
-
     /**
      * A mandatory callback which will be called by the ICE session when
      * it receives packet which is not part of ICE negotiation.
@@ -654,6 +646,14 @@ typedef struct pj_ice_sess_cb
      * If an internal TCP keep alive, this mount the error to the application
      */
     void	(*on_ice_destroy)(pj_ice_sess *ice);
+
+    /** Send on a specific direct TCP connection, not just to a peer
+     * address. Used by the ICE stream transport for established paths.
+     */
+    pj_status_t (*on_tx_tcp)(pj_ice_sess *ice, unsigned comp_id,
+                             unsigned transport_id, unsigned tcp_id,
+                             const void *pkt, pj_size_t size,
+                             pj_bool_t app_data);
 
 } pj_ice_sess_cb;
 

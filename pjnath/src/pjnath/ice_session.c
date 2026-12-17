@@ -3228,6 +3228,7 @@ static void start_nominated_check(pj_ice_sess *ice)
             pj_ice_sess_check *c = &ice->clist.checks[j];
             if (c->state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED &&
                 c->rcand == vc->rcand &&
+                c->tcp_id == vc->tcp_id &&
                 c->lcand->transport == vc->lcand->transport &&
                 c->lcand->transport_id == vc->lcand->transport_id &&
                 pj_sockaddr_cmp(&c->lcand->base_addr,
@@ -4725,12 +4726,26 @@ pj_status_t ice_sess_rx_pkt(pj_ice_sess *ice, unsigned comp_id,
         /* Not a STUN packet. Check the source address while the session
          * is still locked, then call application's callback.
          */
-        if (input && comp->valid_check &&
-            (comp->valid_check->tcp_id != input->id ||
-             comp->valid_check->lcand->transport_id != transport_id))
-        {
-            pj_grp_lock_release(ice->grp_lock);
-            return PJNATH_EICEINSRCADDR;
+        if (input && comp->valid_check) {
+            const pj_ice_sess_check *selected = comp->valid_check;
+            pj_bool_t valid = selected->tcp_id == input->id &&
+                              selected->lcand->transport_id == transport_id;
+            if (!valid && !ice->is_complete) {
+                for (i=0; i<ice->valid_list.count; ++i) {
+                    const pj_ice_sess_check *c = &ice->valid_list.checks[i];
+                    if (c->tcp_id == input->id &&
+                        c->lcand->transport_id == transport_id &&
+                        c->lcand->comp_id == comp_id)
+                    {
+                        valid = PJ_TRUE;
+                        break;
+                    }
+                }
+            }
+            if (!valid && (ice->is_complete || ice->opt.check_src_addr)) {
+                pj_grp_lock_release(ice->grp_lock);
+                return PJNATH_EICEINSRCADDR;
+            }
         }
         if (ice->opt.check_src_addr) {
             pj_bool_t check_addr = PJ_TRUE;
