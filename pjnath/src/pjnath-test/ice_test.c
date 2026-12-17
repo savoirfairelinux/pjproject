@@ -2037,6 +2037,7 @@ struct wvp_test
     struct wvp_pkt   txq;       /* List head of queued packets.         */
     pj_sockaddr      bogon;     /* "Unreachable" address (sends fail).  */
     pj_bool_t        shim_err;  /* Set if shim hit an unexpected packet.*/
+    unsigned         comp_cnt;  /* Defaults to one.                     */
     unsigned         tcp_closes;
     struct wvp_sess *caller;
     struct wvp_sess *callee;
@@ -2158,7 +2159,7 @@ static void wvp_poll(struct wvp_test *t, unsigned msec)
     }
 }
 
-/* Create a raw ICE session with a single candidate. Pass
+/* Create a raw ICE session with one candidate per component. Pass
  * wait_pair_timeout == -2 to keep the default (do not override the option).
  */
 static pj_status_t wvp_create_sess(struct wvp_test *t, struct wvp_sess *s,
@@ -2168,7 +2169,7 @@ static pj_status_t wvp_create_sess(struct wvp_test *t, struct wvp_sess *s,
     pj_ice_sess_cb cb;
     pj_ice_sess_options opt;
     pj_str_t loopback, fnd;
-    unsigned cand_id;
+    unsigned i, count = t->comp_cnt ? t->comp_cnt : 1;
     pj_status_t status;
 
     pj_bzero(&cb, sizeof(cb));
@@ -2186,7 +2187,7 @@ static pj_status_t wvp_create_sess(struct wvp_test *t, struct wvp_sess *s,
     loopback = pj_str((char*)"127.0.0.1");
     pj_sockaddr_init(pj_AF_INET(), &s->addr, &loopback, port);
 
-    status = pj_ice_sess_create(t->stun_cfg, name, role, 1, &cb,
+    status = pj_ice_sess_create(t->stun_cfg, name, role, count, &cb,
                                 &s->ufrag, &s->pass, NULL, &s->ice);
     if (status != PJ_SUCCESS)
         return status;
@@ -2200,14 +2201,19 @@ static pj_status_t wvp_create_sess(struct wvp_test *t, struct wvp_sess *s,
     }
 
     fnd = pj_str((char*)(s->mapped ? "Smapped" : "Hhost"));
-    status = pj_ice_sess_add_cand(s->ice, 1, WVP_TP_ID,
-                                  s->mapped ? PJ_ICE_CAND_TYPE_SRFLX :
-                                              PJ_ICE_CAND_TYPE_HOST,
-                                  65535, &fnd, s->mapped ? s->mapped : &s->addr,
-                                  &s->addr, &s->addr,
-                                  pj_sockaddr_get_len(&s->addr), &cand_id,
-                                  s->transport);
-    return status;
+    for (i=1; i<=count; ++i) {
+        status = pj_ice_sess_add_cand(s->ice, i, WVP_TP_ID,
+                                      s->mapped ? PJ_ICE_CAND_TYPE_SRFLX :
+                                                  PJ_ICE_CAND_TYPE_HOST,
+                                      65535, &fnd,
+                                      s->mapped ? s->mapped : &s->addr,
+                                      &s->addr, &s->addr,
+                                      pj_sockaddr_get_len(&s->addr), NULL,
+                                      s->transport);
+        if (status != PJ_SUCCESS)
+            return status;
+    }
+    return PJ_SUCCESS;
 }
 
 /* Build a remote host candidate at the given address. */
@@ -2222,6 +2228,98 @@ static void wvp_init_rcand(pj_ice_sess_cand *c, const pj_sockaddr *addr)
     c->prio = 1862270975;       /* a valid host-candidate priority */
     pj_sockaddr_cp(&c->addr, addr);
     pj_sockaddr_cp(&c->base_addr, addr);
+}
+
+/* Expire the actual scheduled keepalive without waiting tens of seconds. */
+static pj_bool_t run_keepalive(pj_ice_sess *ice)
+{
+    pj_timer_heap_t *heap = ice->stun_cfg.timer_heap;
+    pj_time_val now = {0, 0};
+    int id = ice->timer.id;
+
+    return pj_timer_heap_cancel_if_active(heap, &ice->timer, 0) &&
+           pj_timer_heap_schedule_w_grp_lock(heap, &ice->timer, &now, id,
+                                             ice->grp_lock) == PJ_SUCCESS &&
+           pj_timer_heap_poll(heap, NULL) != 0;
+}
+
+static void keepalive_destroy(pj_ice_sess *ice)
+{
+    struct wvp_sess *s = (struct wvp_sess*)ice->user_data;
+    pj_grp_lock_handler handler;
+
+    if (!pj_timer_entry_running(&ice->timer) || ice->comp_ka != 1 ||
+        pj_stun_session_use_fingerprint(ice->comp[0].stun_sess, PJ_FALSE) ||
+        pj_ice_sess_detach_grp_lock(ice, &handler))
+    {
+        return;
+    }
+    pj_ice_sess_destroy(ice);
+    (*handler)(ice);
+    s->ice = NULL;
+}
+
+static int keepalive_failure_test(app_sess_t *app)
+{
+    struct wvp_test t;
+    struct wvp_sess a, b;
+    unsigned i;
+    int rc = -50;
+
+    pj_bzero(&t, sizeof(t));
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+    pj_list_init(&t.txq);
+    t.stun_cfg = &app->stun_cfg;
+    t.pool = app->pool;
+    t.caller = &a;
+    t.callee = &b;
+    t.comp_cnt = 2;
+    if (wvp_create_sess(&t, &a, "ka1", PJ_ICE_SESS_ROLE_CONTROLLING,
+                        34105, -2) ||
+        wvp_create_sess(&t, &b, "ka2", PJ_ICE_SESS_ROLE_CONTROLLED,
+                        34106, -2) ||
+        pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 2,
+                                      b.ice->lcand) ||
+        pj_ice_sess_create_check_list(b.ice, &a.ufrag, &a.pass, 2,
+                                      a.ice->lcand) ||
+        pj_ice_sess_start_check(a.ice) || pj_ice_sess_start_check(b.ice))
+    {
+        goto done;
+    }
+    for (i=0; i<200 && !(a.completed && b.completed); ++i)
+        wvp_poll(&t, 10);
+    if (a.status || b.status || t.shim_err || !pj_list_empty(&t.txq))
+        goto done;
+
+    /* Fail the first component with no error callback installed. */
+    t.bogon = b.addr;
+    pj_stun_session_use_fingerprint(a.ice->comp[0].stun_sess, PJ_FALSE);
+    if (!run_keepalive(a.ice) || a.ice->comp_ka != 1 ||
+        pj_stun_session_use_fingerprint(a.ice->comp[0].stun_sess, PJ_FALSE) ||
+        !pj_list_empty(&t.txq))
+    {
+        rc = -51; goto done;
+    }
+
+    t.bogon = a.addr;
+    if (!run_keepalive(a.ice) || pj_list_size(&t.txq) != 1 ||
+        t.txq.next->comp_id != 2 || a.ice->comp_ka != 0)
+    {
+        rc = -52; goto done;
+    }
+
+    /* An error callback may destroy the session synchronously. */
+    t.bogon = b.addr;
+    a.ice->cb.on_ice_destroy = &keepalive_destroy;
+    if (!run_keepalive(a.ice) || a.ice) {
+        rc = -53; goto done;
+    }
+    rc = 0;
+done:
+    if (a.ice) pj_ice_sess_destroy(a.ice);
+    if (b.ice) pj_ice_sess_destroy(b.ice);
+    return rc;
 }
 
 int ice_wait_valid_pair_test(void)
@@ -2240,6 +2338,10 @@ int ice_wait_valid_pair_test(void)
         return -10;
     }
     bogon_ip = pj_str((char*)WVP_BOGON_IP);
+
+    rc = keepalive_failure_test(&app_sess);
+    if (rc)
+        goto on_return;
 
     /* --- Sub-test 1: recovery via incoming check ---
      * Callee's own checks (to the bogon) all fail to send, but the caller can

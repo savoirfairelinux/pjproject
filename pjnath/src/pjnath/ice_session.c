@@ -1367,18 +1367,19 @@ static pj_status_t prune_checklist(pj_ice_sess *ice,
 static void on_timer(pj_timer_heap_t *th, pj_timer_entry *te)
 {
     pj_ice_sess *ice = (pj_ice_sess*) te->user_data;
+    pj_grp_lock_t *grp_lock = ice->grp_lock;
     enum timer_type type = (enum timer_type)te->id;
 
     PJ_UNUSED_ARG(th);
 
-    pj_grp_lock_acquire(ice->grp_lock);
+    pj_grp_lock_acquire(grp_lock);
 
     te->id = TIMER_NONE;
 
     if (ice->is_destroying) {
         /* Stray timer, could happen when destroy is invoked while callback
          * is pending. */
-        pj_grp_lock_release(ice->grp_lock);
+        pj_grp_lock_release(grp_lock);
         return;
     }
 
@@ -1466,12 +1467,16 @@ static void on_timer(pj_timer_heap_t *th, pj_timer_entry *te)
         break;
     }
 
-    pj_grp_lock_release(ice->grp_lock);
+    /* A notification may have detached and destroyed the session. */
+    pj_grp_lock_release(grp_lock);
 }
 
 /* Send keep-alive */
 static void ice_keep_alive(pj_ice_sess *ice, pj_bool_t send_now)
 {
+    pj_bool_t notify = PJ_FALSE;
+    pj_status_t status;
+
     if (send_now) {
         /* Send Binding Indication for the component */
         pj_ice_sess_comp *comp = &ice->comp[ice->comp_ka];
@@ -1480,7 +1485,6 @@ static void ice_keep_alive(pj_ice_sess *ice, pj_bool_t send_now)
         pj_ice_msg_data *msg_data;
         int addr_len;
         pj_bool_t saved;
-        pj_status_t status;
 
         /* Must have nominated check by now */
         pj_assert(comp->nominated_check != NULL);
@@ -1510,15 +1514,13 @@ static void ice_keep_alive(pj_ice_sess *ice, pj_bool_t send_now)
                                           PJ_FALSE, PJ_FALSE,
                                           &the_check->rcand->addr,
                                           addr_len, tdata);
-        if (status != PJ_SUCCESS && status != PJ_EPENDING && status != PJ_EBUSY) {
-            if (ice->cb.on_ice_destroy) {
-            ice->cb.on_ice_destroy(ice);
-            }
+        if (ice->is_destroying)
             return;
-        }
 
         /* Restore FINGERPRINT usage */
         pj_stun_session_use_fingerprint(comp->stun_sess, saved);
+        notify = status != PJ_SUCCESS && status != PJ_EPENDING &&
+                 status != PJ_EBUSY;
 
 done:
         ice->comp_ka = (ice->comp_ka + 1) % ice->comp_cnt;
@@ -1532,14 +1534,19 @@ done:
                      ice->comp_cnt;
         pj_time_val_normalize(&delay);
 
-        pj_timer_heap_schedule_w_grp_lock(ice->stun_cfg.timer_heap,
-                                          &ice->timer, &delay,
-                                          TIMER_KEEP_ALIVE,
-                                          ice->grp_lock);
-
+        status = pj_timer_heap_schedule_w_grp_lock(ice->stun_cfg.timer_heap,
+                                                   &ice->timer, &delay,
+                                                   TIMER_KEEP_ALIVE,
+                                                   ice->grp_lock);
+        if (status != PJ_SUCCESS)
+            PJ_PERROR(3,(ice->obj_name, status, "Scheduling ICE keep-alive"));
     } else {
         pj_assert(!"Not expected any timer active");
     }
+
+    /* Continue serving other components unless the callback stops ICE. */
+    if (notify && ice->cb.on_ice_destroy)
+        ice->cb.on_ice_destroy(ice);
 }
 
 /* This function is called when ICE processing completes */
