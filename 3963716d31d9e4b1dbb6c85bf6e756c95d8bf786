@@ -18,6 +18,24 @@
       "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "c2abaa34_35e596f2",
+        "filename": "pjnath/src/pjnath-test/ice_test.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2356,
+      "author": {
+        "id": 6
+      },
+      "writtenOn": "2026-12-17T15:42:47Z",
+      "side": 1,
+      "message": "No export change: the in-tree Visual Studio projects link PJNATH statically, CMake does not support MSVC shared PJPROJECT libraries, and MinGW uses automatic symbol export. An export-restricted downstream DLL would need separate public-API test coverage rather than enlarging the ICE API for a private hook.",
+      "parentUuid": "237e77f9_ccccb5dd",
+      "revId": "3963716d31d9e4b1dbb6c85bf6e756c95d8bf786",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "cf39d354_7fa43dd8",
@@ -31,6 +49,24 @@
       "writtenOn": "2026-12-16T18:49:16Z",
       "side": 1,
       "message": "[error] Line 1548: 🔴 A second check for the same base and peer closes the first check\u0027s still-connecting socket without notifying it. Distinct remote candidates can have the same address (for example host and relayed candidates), so both checks can remain in the checklist; the first stays pending and its timeout can then close the replacement connection. Share the pending connection and notify every waiting transaction, or keep the attempts separate.",
+      "revId": "3963716d31d9e4b1dbb6c85bf6e756c95d8bf786",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "fe530b3d_73920dde",
+        "filename": "pjnath/src/pjnath/stun_sock.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1548,
+      "author": {
+        "id": 6
+      },
+      "writtenOn": "2026-12-17T15:42:47Z",
+      "side": 1,
+      "message": "Fixed in https://review.jami.net/c/pjproject/+/37732/2. Two same-path pending opens stay independent, and timeout cancellation matches the STUN transaction. Once connected, checks can share the established stream. A loopback regression submits two same-path opens and verifies that both transactions get notified.",
+      "parentUuid": "cf39d354_7fa43dd8",
       "revId": "3963716d31d9e4b1dbb6c85bf6e756c95d8bf786",
       "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
     }
