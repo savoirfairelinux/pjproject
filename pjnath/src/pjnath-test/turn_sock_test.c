@@ -18,6 +18,7 @@
  */
 #include "test.h"
 #include "server.h"
+#include "../pjnath/ice_tcp.h"
 
 #define SRV_DOMAIN      "pjsip.lab.domain"
 #define CERT_CA_FILE    "../../pjlib/build/cacert.pem"
@@ -29,6 +30,7 @@ struct test_result
     unsigned    state_called;
     unsigned    rx_data_cnt;
     unsigned    data_sent_cnt;
+    unsigned    cancelled_cnt;
     pj_status_t last_status;
     unsigned    conn_status_cnt;
     pj_status_t last_conn_status;
@@ -335,10 +337,12 @@ static pj_bool_t turn_on_data_sent(pj_turn_sock *turn_sock, pj_ssize_t sent)
     struct test_session *sess;
 
     sess = (struct test_session *)pj_turn_sock_get_user_data(turn_sock);
-    if (sess == NULL || sent <= 0)
+    if (sess == NULL)
         return PJ_TRUE;
-
-    ++sess->result.data_sent_cnt;
+    if (sent == -PJ_ECANCELLED)
+        ++sess->result.cancelled_cnt;
+    else if (sent > 0)
+        ++sess->result.data_sent_cnt;
     return PJ_TRUE;
 }
 
@@ -708,6 +712,54 @@ static int payload_send_test(pj_stun_config *stun_cfg,
             rc = -506;
             goto on_return;
         }
+#if !PJ_IOQUEUE_FAST_TRACK && PJ_HAS_TCP
+        if (tp_type == PJ_TURN_TP_TCP) {
+            unsigned queued;
+            pj_sockaddr other = peer_addr;
+            other.ipv4.sin_addr.s_addr = pj_htonl(0x7f000002);
+            status = pj_turn_sock_sendto3(sess->turn_sock,
+                                          (const pj_uint8_t*)control,
+                                          sizeof(control)-1, &peer_addr,
+                                          pj_sockaddr_get_len(&peer_addr),
+                                          NULL, PJ_FALSE);
+            if (status != PJ_EPENDING) {
+                rc = -508; goto on_return;
+            }
+            for (queued=0; queued<32; ++queued) {
+                status = pj_turn_sock_sendto(sess->turn_sock,
+                                             (const pj_uint8_t*)payload,
+                                             sizeof(payload)-1, &peer_addr,
+                                             pj_sockaddr_get_len(&peer_addr));
+                if (status != PJ_EPENDING)
+                    break;
+            }
+            if (!queued || status != PJ_EBUSY ||
+                pj_turn_sock_set_perm(sess->turn_sock, 1, &other, 0) !=
+                PJ_ETOOMANY)
+            {
+                rc = -509; goto on_return;
+            }
+            ice_turn_cancel_relay_writes(sess->turn_sock);
+            if (!peer_received(stun_cfg, peer, control) ||
+                sess->result.cancelled_cnt != queued ||
+                sess->result.data_sent_cnt != app_sent)
+            {
+                rc = -510; goto on_return;
+            }
+            /* The next packet must not be a cancelled media frame. */
+            status = pj_turn_sock_sendto(sess->turn_sock,
+                                         (const pj_uint8_t*)control,
+                                         sizeof(control)-1, &peer_addr,
+                                         pj_sockaddr_get_len(&peer_addr));
+            if (status != PJ_EPENDING ||
+                !peer_received(stun_cfg, peer, control) ||
+                sess->result.cancelled_cnt != queued ||
+                sess->result.data_sent_cnt != app_sent+1)
+            {
+                rc = -511; goto on_return;
+            }
+        }
+#endif
     }
 
 on_return:

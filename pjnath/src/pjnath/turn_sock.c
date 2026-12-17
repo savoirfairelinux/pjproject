@@ -71,6 +71,18 @@ typedef struct tcp_data_conn_t
     ice_tcp_write       *writes;
 } tcp_data_conn_t;
 
+typedef struct relay_write
+{
+    pj_ioqueue_op_key_t  key;
+    pj_uint8_t          *packet;
+    unsigned             size;
+    unsigned             overhead;
+    pj_bool_t            app_data;
+    pj_bool_t            internal;
+    pj_bool_t            pending;
+    struct relay_write  *next;
+} relay_write;
+
 
 struct pj_turn_sock
 {
@@ -106,10 +118,9 @@ struct pj_turn_sock
     pj_str_t             server_name;
 #endif
 
-    pj_ioqueue_op_key_t  send_key;
     pj_ioqueue_op_key_t  int_send_key;
-    pj_ioqueue_op_key_t  control_send_key;
-    unsigned             send_overhead;
+    relay_write          relay_writes[4];
+    relay_write         *stream_head;
 
     /* Data connection, when peer_conn_type==PJ_TURN_TP_TCP (RFC 6062) */
     pj_bool_t            ice_framing;
@@ -870,11 +881,8 @@ static pj_bool_t on_connect_complete(pj_turn_sock *turn_sock,
     }
 
     /* Init send_key */
-    pj_ioqueue_op_key_init(&turn_sock->send_key, sizeof(turn_sock->send_key));
     pj_ioqueue_op_key_init(&turn_sock->int_send_key,
                            sizeof(turn_sock->int_send_key));
-    pj_ioqueue_op_key_init(&turn_sock->control_send_key,
-                           sizeof(turn_sock->control_send_key));
 
     /* Send Allocate request */
     status = pj_turn_session_alloc(turn_sock->sess, &turn_sock->alloc_param);
@@ -1127,29 +1135,93 @@ static pj_bool_t on_data_read_asock(pj_activesock_t *asock,
     return on_data_read(turn_sock, data, size, status, remainder);
 }
 
+void ice_turn_cancel_relay_writes(pj_turn_sock *sock)
+{
+    unsigned i, cancelled = 0;
+    pj_grp_lock_acquire(sock->grp_lock);
+    /* Only the stream head is backend-owned. Drop queued peer packets,
+     * but preserve the allocation's own transactions (e.g. Refresh).
+     */
+    if (sock->stream_head) {
+        relay_write **link = &sock->stream_head->next;
+        while (*link) {
+            relay_write *write = *link;
+            if (write->internal) {
+                link = &write->next;
+            } else {
+                *link = write->next;
+                write->pending = PJ_FALSE;
+                if (write->app_data)
+                    ++cancelled;
+            }
+        }
+    }
+    for (i=0; i<PJ_ARRAY_SIZE(sock->relay_writes); ++i) {
+        relay_write *write = &sock->relay_writes[i];
+        if (write->pending && write->app_data) {
+            /* The backend may still own the buffer and key. */
+            write->app_data = PJ_FALSE;
+            ++cancelled;
+        }
+    }
+    while (cancelled && sock->cb.on_data_sent) {
+        --cancelled;
+        sock->cb.on_data_sent(sock, -PJ_ECANCELLED);
+    }
+    pj_grp_lock_release(sock->grp_lock);
+}
+
 static pj_bool_t on_data_sent(pj_turn_sock *turn_sock,
                               pj_ioqueue_op_key_t *send_key,
                               pj_ssize_t sent)
 {
-    pj_ssize_t body_sent = sent;
+    pj_ssize_t results[PJ_ARRAY_SIZE(turn_sock->relay_writes)];
+    unsigned i, count = 0;
+    relay_write *write = (relay_write*)send_key->user_data;
 
-    /* Don't report to callback if this is internal message. */
-    if (send_key == &turn_sock->int_send_key ||
-        send_key == &turn_sock->control_send_key)
-    {
+    if (send_key == &turn_sock->int_send_key)
+        return PJ_TRUE;
+
+    /* RFC 6062 peer writes already report payload bytes. */
+    if (!write) {
+        if (turn_sock->cb.on_data_sent)
+            turn_sock->cb.on_data_sent(turn_sock, sent);
         return PJ_TRUE;
     }
 
-    if (send_key == &turn_sock->send_key && sent > 0)
-    {
-        pj_ssize_t header_len = turn_sock->send_overhead;
-        body_sent = sent > header_len ? sent - header_len : 0;
-    }
+    pj_grp_lock_acquire(turn_sock->grp_lock);
+    for (;;) {
+        pj_status_t status;
 
-    if (turn_sock->cb.on_data_sent) {
-        (*turn_sock->cb.on_data_sent)(turn_sock, body_sent);
+        if (write->app_data) {
+            if (sent > 0)
+                sent = sent > write->overhead ? sent - write->overhead : 0;
+            results[count++] = sent;
+        }
+        write->pending = PJ_FALSE;
+        if (turn_sock->conn_type != PJ_TURN_TP_TCP)
+            break;
+        turn_sock->stream_head = write = write->next;
+        if (!write)
+            break;
+        if (sent < 0 || turn_sock->is_destroying) {
+            sent = -PJ_ECANCELLED;
+            continue;
+        }
+        sent = write->size;
+        status = pj_activesock_send(turn_sock->active_sock, &write->key,
+                                    write->packet, &sent, 0);
+        if (status == PJ_EPENDING)
+            break;
+        if (status != PJ_SUCCESS) {
+            show_err(turn_sock, "queued TURN send()", status);
+            sent = -(pj_ssize_t)status;
+        }
     }
-
+    for (i=0; i<count && turn_sock->cb.on_data_sent; ++i) {
+        turn_sock->cb.on_data_sent(turn_sock, results[i]);
+    }
+    pj_grp_lock_release(turn_sock->grp_lock);
     return PJ_TRUE;
 }
 
@@ -1220,6 +1292,7 @@ static pj_status_t send_pkt(pj_turn_session *sess,
     pj_ssize_t len = pkt_len;
     pj_status_t status = PJ_SUCCESS;
     pj_ioqueue_op_key_t *send_key;
+    relay_write *write = NULL;
 
     if (sent)
         *sent = 0;
@@ -1230,11 +1303,7 @@ static pj_status_t send_pkt(pj_turn_session *sess,
         return PJ_EINVALIDOP;
     }
 
-    send_key = &turn_sock->send_key;
-    if (send_type == TURN_SEND_INTERNAL)
-        send_key = &turn_sock->int_send_key;
-    else if (send_type == TURN_SEND_CONTROL)
-        send_key = &turn_sock->control_send_key;
+    send_key = &turn_sock->int_send_key;
     if (turn_sock->alloc_param.peer_conn_type == PJ_TURN_TP_TCP) {
         pj_turn_session_info info;
         status = pj_turn_session_get_info(sess, &info);
@@ -1293,13 +1362,63 @@ static pj_status_t send_pkt(pj_turn_session *sess,
         }
     }
 
+    /* The session reuses its ChannelData/Send Indication encoding buffer.
+     * A triggered check can follow a response before either write drains.
+     */
+    if (send_type != TURN_SEND_INTERNAL ||
+        turn_sock->conn_type == PJ_TURN_TP_TCP)
+    {
+        unsigned i;
+        unsigned capacity = PJ_TURN_MAX_PKT_LEN > PJ_STUN_MAX_PKT_LEN ?
+                            PJ_TURN_MAX_PKT_LEN : PJ_STUN_MAX_PKT_LEN;
+        if (pkt_len > capacity)
+            return PJ_ETOOBIG;
+        for (i=0; i<PJ_ARRAY_SIZE(turn_sock->relay_writes); ++i) {
+            if (!turn_sock->relay_writes[i].pending) {
+                write = &turn_sock->relay_writes[i];
+                break;
+            }
+        }
+        /* STUN treats PJ_EBUSY as a successful send. Reliable requests
+         * are not retransmitted, so report an actual submission failure.
+         */
+        if (!write)
+            return send_type == TURN_SEND_APP_DATA ? PJ_EBUSY : PJ_ETOOMANY;
+        if (!write->packet)
+            write->packet = pj_pool_alloc(turn_sock->pool, capacity);
+        pj_memcpy(write->packet, pkt, pkt_len);
+        pkt = write->packet;
+        write->app_data = send_type == TURN_SEND_APP_DATA;
+        write->internal = send_type == TURN_SEND_INTERNAL;
+        write->size = pkt_len;
+        write->overhead = pkt_len - body_len;
+        write->pending = PJ_TRUE;
+        write->next = NULL;
+        send_key = &write->key;
+        pj_ioqueue_op_key_init(send_key, sizeof(*send_key));
+        send_key->user_data = write;
+    }
+
     if (turn_sock->conn_type == PJ_TURN_TP_UDP) {
         status = pj_activesock_sendto(turn_sock->active_sock,
                                       send_key, pkt, &len, 0,
                                       dst_addr, dst_addr_len);
     } else if (turn_sock->conn_type == PJ_TURN_TP_TCP) {
+        /* All packets share the control socket's partial-send state,
+         * including the TURN transactions themselves.
+         */
+        if (turn_sock->stream_head) {
+            relay_write *tail = turn_sock->stream_head;
+            while (tail->next)
+                tail = tail->next;
+            tail->next = write;
+            return PJ_EPENDING;
+        }
+        turn_sock->stream_head = write;
         status = pj_activesock_send(turn_sock->active_sock,
                                     send_key, pkt, &len, 0);
+        if (status != PJ_EPENDING)
+            turn_sock->stream_head = NULL;
     }
 #if PJ_HAS_SSL_SOCK
     else if (turn_sock->conn_type == PJ_TURN_TP_TLS) {
@@ -1311,8 +1430,8 @@ static pj_status_t send_pkt(pj_turn_session *sess,
         PJ_ASSERT_RETURN(!"Invalid TURN conn_type", PJ_EINVAL);
     }
 
-    if (status == PJ_EPENDING && send_key == &turn_sock->send_key)
-        turn_sock->send_overhead = pkt_len - body_len;
+    if (write && status != PJ_EPENDING)
+        write->pending = PJ_FALSE;
     if (status == PJ_SUCCESS && sent) {
         unsigned overhead = pkt_len - body_len;
         *sent = len > (pj_ssize_t)overhead ? (unsigned)len - overhead : 0;
