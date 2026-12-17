@@ -18,6 +18,24 @@
       "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "bdee6dae_4ff73144",
+        "filename": "pjnath/src/pjnath-test/ice_test.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2901,
+      "author": {
+        "id": 6
+      },
+      "writtenOn": "2026-12-17T15:42:42Z",
+      "side": 1,
+      "message": "Addressed in https://review.jami.net/c/pjproject/+/37733/2. The deadline regression now allows 750 ms of scheduling slack and delays polling by an extra 1500 ms to keep a restarted window distinguishable. A separate case polls after the full deadline and checks that nomination starts without another wait.",
+      "parentUuid": "5e26e833_00ee4275",
+      "revId": "8cdf4d512873d8a37ef395a7ecacf564d21e009e",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "c4401101_a14d4384",
@@ -35,6 +53,24 @@
       "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "0617ff3f_3b681d25",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1622,
+      "author": {
+        "id": 6
+      },
+      "writtenOn": "2026-12-17T15:42:42Z",
+      "side": 1,
+      "message": "Addressed later in the stack in https://review.jami.net/c/pjproject/+/37733/2. The remote PRFLX base is unknown, so a remote PRFLX pair keeps the full nomination window. The follow-up covers remote PRFLX, TURN-backed local PRFLX, and a late triggered check.",
+      "parentUuid": "c4401101_a14d4384",
+      "revId": "8cdf4d512873d8a37ef395a7ecacf564d21e009e",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "174c2e2a_c534d98a",
@@ -48,6 +84,24 @@
       "writtenOn": "2026-12-16T18:41:33Z",
       "side": 1,
       "message": "[warning] Line 1631: 🟡 After a role conflict, existing checklist priorities retain the old role, while newly valid pairs use the new one. For reversed local/remote priorities, a genuinely higher-priority pending pair can compare equal here and be nominated over at the cap. Recalculate checklist priorities on role change, or compare using consistently recalculated priorities.",
+      "revId": "8cdf4d512873d8a37ef395a7ecacf564d21e009e",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "7cf1494c_61112a07",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1631,
+      "author": {
+        "id": 6
+      },
+      "writtenOn": "2026-12-17T15:42:42Z",
+      "side": 1,
+      "message": "Fixed in https://review.jami.net/c/pjproject/+/37733/2. A role switch recomputes and sorts both lists and refreshes the component\u0027s valid/nominated selections. The conflict handler finds the original request again after sorting. The regression checks that reversed candidate priorities change order with the role.",
+      "parentUuid": "174c2e2a_c534d98a",
       "revId": "8cdf4d512873d8a37ef395a7ecacf564d21e009e",
       "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
     }
