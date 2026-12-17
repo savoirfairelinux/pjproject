@@ -740,7 +740,7 @@ static pj_status_t add_stun_and_host(pj_ice_strans *ice_st,
     cand->comp_id = (pj_uint8_t) comp->comp_id;
     cand->transport = stun_cfg->conn_type == PJ_STUN_TP_UDP ?
                                                 PJ_CAND_UDP :
-                                                PJ_CAND_TCP_PASSIVE;
+                                                PJ_CAND_TCP_ACTIVE;
 
     /* Allocate and initialize STUN socket data */
     data = PJ_POOL_ZALLOC_T(ice_st->pool, sock_user_data);
@@ -1411,7 +1411,7 @@ static void sess_init_update(pj_ice_strans *ice_st)
 
     /* Notify application when all candidates have been gathered */
     for (i=0; i<ice_st->comp_cnt; ++i) {
-        unsigned j;
+        unsigned j, first_valid;
         pj_ice_strans_comp *comp = ice_st->comp[i];
 
         /* This function can be called when all components or candidates
@@ -1424,6 +1424,7 @@ static void sess_init_update(pj_ice_strans *ice_st)
         }
 
         status = PJ_EUNKNOWN;
+        first_valid = comp->cand_cnt;
         for (j=0; j<comp->cand_cnt; ++j) {
             pj_ice_sess_cand *cand = &comp->cand_list[j];
 
@@ -1435,17 +1436,19 @@ static void sess_init_update(pj_ice_strans *ice_st)
                 return;
             }
 
-            if (status == PJ_EUNKNOWN) {
+            if (cand->status == PJ_SUCCESS && first_valid == comp->cand_cnt)
+                first_valid = j;
+            if (status == PJ_EUNKNOWN || cand->status == PJ_SUCCESS)
                 status = cand->status;
-            } else {
-                /* We only need one successful candidate. */
-                if (cand->status == PJ_SUCCESS)
-                    status = PJ_SUCCESS;
-            }
         }
 
         if (status != PJ_SUCCESS)
             break;
+        if (comp->default_cand >= comp->cand_cnt ||
+            comp->cand_list[comp->default_cand].status != PJ_SUCCESS)
+        {
+            comp->default_cand = first_valid;
+        }
     }
 
     /* All candidates have been gathered or there's no successful
@@ -2933,26 +2936,19 @@ static pj_bool_t stun_on_status(pj_stun_sock *stun_sock,
 
     switch (op) {
     case PJ_STUN_SOCK_DNS_OP:
-        if (status != PJ_SUCCESS) {
-            /* May not have cand, e.g. when error during init */
-            if (cand)
-                cand->status = status;
-            if (!ice_st->cfg.stun_tp[tp_idx].ignore_stun_error) {
-                sess_fail(ice_st, PJ_ICE_STRANS_OP_INIT,
-                          "DNS resolution failed", status);
-            } else {
-                PJ_LOG(4,(ice_st->obj_name,
-                          "STUN error is ignored for comp %d",
-                          comp->comp_id));
-            }
-        }
-        break;
     case PJ_STUN_SOCK_BINDING_OP:
     case PJ_STUN_SOCK_MAPPED_ADDR_CHANGE:
         if (status == PJ_SUCCESS) {
             pj_stun_sock_info info;
 
             status = pj_stun_sock_get_info(stun_sock, &info);
+            if (status == PJ_SUCCESS &&
+                cand->transport == PJ_CAND_TCP_ACTIVE &&
+                info.discovery_addr.addr.sa_family !=
+                info.mapped_addr.addr.sa_family)
+            {
+                status = PJ_EAFNOTSUP;
+            }
             if (status == PJ_SUCCESS) {
                 char ipaddr[PJ_INET6_ADDRSTRLEN+10];
                 const char *op_name = (op==PJ_STUN_SOCK_BINDING_OP) ?
@@ -2961,7 +2957,19 @@ static pj_bool_t stun_on_status(pj_stun_sock *stun_sock,
                 pj_bool_t dup = PJ_FALSE;
                 pj_bool_t init_done;
 
-                if (info.mapped_addr.addr.sa_family == pj_AF_INET() &&
+                /* A TCP discovery connection maps its ephemeral source,
+                 * not our listener. Advertise only the active address.
+                 */
+                if (cand->transport == PJ_CAND_TCP_ACTIVE) {
+                    pj_sockaddr_cp(&cand->base_addr, &info.discovery_addr);
+                    pj_sockaddr_set_port(&cand->base_addr,
+                                         pj_sockaddr_get_port(&info.bound_addr));
+                    pj_sockaddr_cp(&cand->rel_addr, &cand->base_addr);
+                    pj_sockaddr_set_port(&cand->rel_addr, 9);
+                    pj_sockaddr_set_port(&info.mapped_addr, 9);
+                    pj_ice_calc_foundation(ice_st->pool, &cand->foundation,
+                                           cand->type, &cand->base_addr);
+                } else if (info.mapped_addr.addr.sa_family == pj_AF_INET() &&
                     cand->base_addr.addr.sa_family == pj_AF_INET6())
                 {
                     /* We get an IPv4 mapped address for our IPv6
@@ -3001,6 +3009,7 @@ static pj_bool_t stun_on_status(pj_stun_sock *stun_sock,
                  */
                 for (i=0; i<comp->cand_cnt; ++i) {
                     if (comp->cand_list[i].type == PJ_ICE_CAND_TYPE_HOST &&
+                        comp->cand_list[i].transport == cand->transport &&
                         pj_sockaddr_cmp(&comp->cand_list[i].addr,
                                         &info.mapped_addr) == 0)
                     {
@@ -3086,6 +3095,7 @@ static pj_bool_t stun_on_status(pj_stun_sock *stun_sock,
                 comp->cand_cnt==1)
             {
                 sess_fail(ice_st, PJ_ICE_STRANS_OP_INIT,
+                          op == PJ_STUN_SOCK_DNS_OP ? "DNS resolution failed" :
                           "STUN binding request failed", status);
             } else {
                 pj_bool_t init_done;
@@ -3094,20 +3104,12 @@ static pj_bool_t stun_on_status(pj_stun_sock *stun_sock,
                           "STUN error is ignored for comp %d",
                           comp->comp_id));
 
-                if (cand) {
-                    unsigned idx = (unsigned)(cand - comp->cand_list);
-
-                    /* Update default candidate index */
-                    if (comp->default_cand == idx) {
-                        comp->default_cand = !idx;
-                    }
-                }
-
                 sess_init_update(ice_st);
 
                 /* Invoke on_new_candidate() callback */
                 init_done = (ice_st->state==PJ_ICE_STRANS_STATE_READY);
-                if (op == PJ_STUN_SOCK_BINDING_OP &&
+                if ((op == PJ_STUN_SOCK_BINDING_OP ||
+                     op == PJ_STUN_SOCK_DNS_OP) &&
                     ice_st->cb.on_new_candidate && init_done)
                 {
                     (*ice_st->cb.on_new_candidate) (ice_st, NULL, PJ_TRUE);

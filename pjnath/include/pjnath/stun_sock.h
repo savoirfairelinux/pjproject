@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -42,8 +42,8 @@ PJ_BEGIN_DECL
  * @addtogroup PJNATH_STUN_SOCK
  * @{
  *
- * The STUN transport provides asynchronous UDP like socket transport
- * with the additional STUN capability. It has the following features:
+ * The STUN transport provides asynchronous STUN Binding discovery over
+ * UDP and TCP. It has the following features:
  *
  *  - API to send and receive UDP packets
  *
@@ -161,10 +161,12 @@ typedef struct pj_stun_sock_cb
      *    PJ_SUCCESS.
      *  - anytime when the transport has detected that the publicly mapped
      *    address has changed, this callback will be called with \a op
-     *    argument set to PJ_STUN_SOCK_KEEP_ALIVE_OP and \a status
+     *    argument set to PJ_STUN_SOCK_MAPPED_ADDR_CHANGE and \a status
      *    argument set to PJ_SUCCESS. On this case and the case above,
      *    application will get the resolved public address in the
      *    #pj_stun_sock_info structure.
+     *  - a successful keep-alive with no address change is reported
+     *    with \a op set to PJ_STUN_SOCK_KEEP_ALIVE_OP.
      *  - for any terminal error (such as STUN time-out, DNS resolution
      *    failure, or keep-alive failure), this callback will be called
      *    with the \a status argument set to non-PJ_SUCCESS.
@@ -194,7 +196,7 @@ typedef struct pj_stun_sock_cb
 typedef struct pj_stun_sock_info
 {
     /**
-     * The bound address of the socket.
+     * The bound address of the UDP socket or TCP listener.
      */
     pj_sockaddr     bound_addr;
 
@@ -207,6 +209,7 @@ typedef struct pj_stun_sock_info
      * The publicly mapped address. It may contain zero address when the
      * mapped address has not been resolved. Application may query whether
      * this field contains valid address with pj_sockaddr_has_addr().
+     * For TCP this is the mapping of \a discovery_addr, not the listener.
      */
     pj_sockaddr     mapped_addr;
 
@@ -230,6 +233,14 @@ typedef struct pj_stun_sock_info
      * The tranport type of the socket
      */
     pj_stun_tp_type conn_type;
+
+    /**
+     * Local address of the outgoing TCP connection to the STUN server,
+     * including its ephemeral port. Zero before connecting and for UDP.
+     * Only the IP address is relevant to an active ICE-TCP candidate,
+     * which uses port 9.
+     */
+    pj_sockaddr     discovery_addr;
 
 } pj_stun_sock_info;
 
@@ -415,8 +426,13 @@ PJ_DECL(pj_status_t) pj_stun_sock_create(pj_stun_config *stun_cfg,
  * Start the STUN transport. This will start the DNS SRV resolution for
  * the STUN server (if desired), and once the server is resolved, STUN
  * Binding request will be sent to resolve the publicly mapped address.
+ * For TCP, discovery connects asynchronously from a separate ephemeral
+ * port on the configured interface. This connection carries STUN messages
+ * without ICE peer framing and is reused for keep-alives. TCP connection
+ * failures are reported as PJ_STUN_SOCK_BINDING_OP before the first
+ * successful Binding, or PJ_STUN_SOCK_KEEP_ALIVE_OP afterwards.
  * Once the initial STUN Binding response is received, the keep-alive
- * timer will be started.
+ * timer will be started if enabled.
  *
  * @param stun_sock     The STUN transport instance.
  * @param domain        The domain, hostname, or IP address of the STUN
@@ -429,7 +445,8 @@ PJ_DECL(pj_status_t) pj_stun_sock_create(pj_stun_config *stun_cfg,
  *                      DNS SRV records. The recommended value for this
  *                      parameter is PJ_STUN_PORT.
  * @param resolver      If this parameter is not NULL, then the \a domain
- *                      parameter will be first resolved with DNS SRV and
+ *                      parameter will be first resolved with DNS SRV
+ *                      (_stun._udp or _stun._tcp according to transport) and
  *                      then fallback to using DNS A/AAAA resolution when
  *                      DNS SRV resolution fails. If this parameter is
  *                      NULL, the \a domain parameter will be resolved as
@@ -492,8 +509,7 @@ PJ_DECL(pj_grp_lock_t *) pj_stun_sock_get_grp_lock(pj_stun_sock *stun_sock);
 
 
 /**
- * Get the STUN transport info. The transport info contains, among other
- * things, the allocated relay address.
+ * Get the STUN transport info, including the local and mapped addresses.
  *
  * @param stun_sock     The STUN transport instance.
  * @param info          Pointer to be filled with STUN transport info.

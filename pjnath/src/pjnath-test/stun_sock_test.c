@@ -300,6 +300,342 @@ static void handle_events(pj_stun_config *cfg, unsigned msec_delay)
     pj_ioqueue_poll(cfg->ioqueue, &delay);
 }
 
+#if PJ_HAS_TCP
+static pj_bool_t tcp_readable(pj_stun_config *cfg, pj_sock_t fd)
+{
+    unsigned i;
+
+    for (i=0; i<500; ++i) {
+        pj_fd_set_t fds;
+        pj_time_val zero = {0, 0};
+
+        handle_events(cfg, 10);
+        PJ_FD_ZERO(&fds);
+        PJ_FD_SET(fd, &fds);
+        if (pj_sock_select((int)fd+1, &fds, NULL, NULL, &zero) == 1)
+            return PJ_TRUE;
+    }
+    return PJ_FALSE;
+}
+
+/* Read exactly one unframed STUN request, even over multiple TCP reads. */
+static pj_status_t tcp_get_request(pj_stun_config *cfg, pj_sock_t fd,
+                                   pj_stun_msg_hdr *hdr)
+{
+    pj_uint8_t buf[PJ_STUN_MAX_PKT_LEN];
+    pj_size_t need = sizeof(*hdr), used = 0;
+
+    while (used < need) {
+        pj_ssize_t n = need - used;
+        pj_status_t status;
+
+        if (!tcp_readable(cfg, fd))
+            return PJ_ETIMEDOUT;
+        status = pj_sock_recv(fd, buf + used, &n, 0);
+        if (status != PJ_SUCCESS || !n)
+            return status != PJ_SUCCESS ? status : PJ_EEOF;
+        used += n;
+        if (used == sizeof(*hdr)) {
+            pj_memcpy(hdr, buf, sizeof(*hdr));
+            if (pj_ntohs(hdr->type) != PJ_STUN_BINDING_REQUEST ||
+                pj_ntohl(hdr->magic) != PJ_STUN_MAGIC)
+            {
+                return PJNATH_EINSTUNMSGTYPE;
+            }
+            need += pj_ntohs(hdr->length);
+            if (need > sizeof(buf))
+                return PJNATH_EINSTUNMSGLEN;
+        }
+    }
+    return pj_stun_msg_check(buf, used, PJ_STUN_IS_DATAGRAM);
+}
+
+static pj_status_t tcp_send(pj_sock_t fd, const void *data, pj_size_t size)
+{
+    const pj_uint8_t *p = (const pj_uint8_t*)data;
+
+    while (size) {
+        pj_ssize_t n = size;
+        pj_status_t status = pj_sock_send(fd, p, &n, 0);
+        if (status != PJ_SUCCESS || !n)
+            return status != PJ_SUCCESS ? status : PJ_EEOF;
+        p += n;
+        size -= n;
+    }
+    return PJ_SUCCESS;
+}
+
+enum tcp_test_mode
+{
+    TCP_BINDING,
+    TCP_ICE_ACTIVE,
+    TCP_EARLY_EOF,
+    TCP_BAD_LENGTH,
+    TCP_CONNECT_FAILED,
+    TCP_NO_RESPONSE,
+    TCP_DESTROY_PENDING
+};
+
+static int tcp_binding_test(pj_stun_config *cfg, enum tcp_test_mode mode)
+{
+    pj_str_t ip = pj_str("127.0.0.1");
+    pj_str_t host = pj_str("stun.example.test");
+    pj_str_t service = pj_str("_stun._tcp.stun.example.test");
+    pj_str_t target = pj_str("server.example.test");
+    pj_sock_t listener = PJ_INVALID_SOCKET, fd = PJ_INVALID_SOCKET;
+    pj_sockaddr addr, local, mapped;
+    int addr_len = sizeof(addr), ret = 0;
+    pj_dns_server *dns = NULL;
+    pj_dns_resolver *res = NULL;
+    pj_stun_config tcp_cfg = *cfg;
+    pj_stun_sock_cfg sock_cfg;
+    pj_stun_sock_cb cb;
+    struct stun_client client;
+    pj_stun_sock_info info;
+    pj_ice_strans *ice = NULL;
+    pj_status_t status;
+    unsigned i, round;
+    pj_uint16_t port;
+    pj_stun_msg_hdr hdr;
+
+    PJ_LOG(3,(THIS_FILE, "  TCP Binding discovery (%d)", mode));
+    pj_bzero(&client, sizeof(client));
+    client.destroy_on_err = mode != TCP_NO_RESPONSE;
+    if (mode == TCP_NO_RESPONSE)
+        tcp_cfg.rto_msec = 100;
+    client.pool = pj_pool_create(mem, "stuntcp", 512, 512, NULL);
+    pj_stun_sock_cfg_default(&sock_cfg);
+    sock_cfg.ka_interval = 1;
+    sock_cfg.async_cnt = 2;
+    PJ_TEST_SUCCESS(pj_sockaddr_init(pj_AF_INET(), &addr, &ip, 0),
+                    NULL, {ret = -910; goto done;});
+    sock_cfg.bound_addr = addr;
+    PJ_TEST_SUCCESS(pj_sock_socket(pj_AF_INET(), pj_SOCK_STREAM(), 0,
+                                    &listener),
+                    NULL, {ret = -911; goto done;});
+    PJ_TEST_SUCCESS(pj_sock_bind(listener, &addr, pj_sockaddr_get_len(&addr)),
+                    NULL, {ret = -912; goto done;});
+    if (mode != TCP_CONNECT_FAILED) {
+        PJ_TEST_SUCCESS(pj_sock_listen(listener, 1),
+                        NULL, {ret = -913; goto done;});
+    }
+    PJ_TEST_SUCCESS(pj_sock_getsockname(listener, &addr, &addr_len),
+                    NULL, {ret = -914; goto done;});
+    port = pj_sockaddr_get_port(&addr);
+
+    if (mode == TCP_BINDING) {
+        pj_dns_parsed_rr rr;
+        pj_sockaddr ns;
+        pj_uint16_t ns_port;
+
+        PJ_TEST_SUCCESS(pj_dns_server_create(mem, cfg->ioqueue, pj_AF_INET(),
+                                             0, 0, &dns),
+                        NULL, {ret = -915; goto done;});
+        PJ_TEST_SUCCESS(pj_dns_server_get_addr(dns, &ns),
+                        NULL, {ret = -916; goto done;});
+        ns_port = pj_sockaddr_get_port(&ns);
+        pj_dns_init_srv_rr(&rr, &service, PJ_DNS_CLASS_IN, 60, 0, 0,
+                           port, &target);
+        PJ_TEST_SUCCESS(pj_dns_server_add_rec(dns, 1, &rr),
+                        NULL, {ret = -917; goto done;});
+        pj_dns_init_a_rr(&rr, &target, PJ_DNS_CLASS_IN, 60,
+                         &addr.ipv4.sin_addr);
+        PJ_TEST_SUCCESS(pj_dns_server_add_rec(dns, 1, &rr),
+                        NULL, {ret = -918; goto done;});
+        PJ_TEST_SUCCESS(pj_dns_resolver_create(mem, NULL, 0, cfg->timer_heap,
+                                               cfg->ioqueue, &res),
+                        NULL, {ret = -919; goto done;});
+        PJ_TEST_SUCCESS(pj_dns_resolver_set_ns(res, 1, &ip, &ns_port),
+                        NULL, {ret = -920; goto done;});
+        port = 1;       /* Only the TCP SRV record has the right port. */
+    }
+
+    if (mode == TCP_ICE_ACTIVE) {
+        pj_ice_strans_cfg ice_cfg;
+        pj_ice_strans_cb ice_cb;
+
+        pj_ice_strans_cfg_default(&ice_cfg);
+        ice_cfg.stun_cfg = tcp_cfg;
+        ice_cfg.stun.cfg = sock_cfg;
+        ice_cfg.stun.conn_type = PJ_STUN_TP_TCP;
+        ice_cfg.stun.server = ip;
+        ice_cfg.stun.port = port;
+        ice_cfg.stun.max_host_cands = 0;
+        pj_bzero(&ice_cb, sizeof(ice_cb));
+        status = pj_ice_strans_create("tcp-srflx", &ice_cfg, 1, NULL,
+                                      &ice_cb, &ice);
+    } else {
+        pj_bzero(&cb, sizeof(cb));
+        cb.on_status = &stun_sock_on_status;
+        cb.on_rx_data = &stun_sock_on_rx_data;
+        PJ_TEST_SUCCESS(pj_stun_sock_create(&tcp_cfg, NULL, pj_AF_INET(),
+                                            PJ_STUN_TP_TCP, &cb, &sock_cfg,
+                                            &client, &client.sock),
+                        NULL, {ret = -921; goto done;});
+        status = pj_stun_sock_start(client.sock, res ? &host : &ip, port, res);
+    }
+    if (mode == TCP_CONNECT_FAILED) {
+        /* A bound but non-listening socket refuses the connection. */
+        for (i=0; i<100 && client.sock; ++i)
+            handle_events(cfg, 50);
+        PJ_TEST_TRUE(!client.sock, NULL, {ret = -947; goto done;});
+        PJ_TEST_EQ(client.last_op, PJ_STUN_SOCK_BINDING_OP,
+                   NULL, {ret = -948; goto done;});
+        goto done;
+    }
+    PJ_TEST_SUCCESS(status, NULL, {ret = -922; goto done;});
+    if (mode == TCP_DESTROY_PENDING) {
+        pj_stun_sock_destroy(client.sock);
+        client.sock = NULL;
+        goto done;
+    }
+
+    PJ_TEST_TRUE(tcp_readable(cfg, listener), NULL, {ret = -923; goto done;});
+    addr_len = sizeof(local);
+    PJ_TEST_SUCCESS(pj_sock_accept(listener, &fd, &local, &addr_len),
+                    NULL, {ret = -924; goto done;});
+    mapped = local;
+    for (round=0; round<2; ++round) {
+        pj_stun_msg *msg;
+        pj_uint8_t buf[256];
+        pj_size_t len;
+
+        PJ_TEST_SUCCESS(tcp_get_request(cfg, fd, &hdr),
+                        NULL, {ret = -925; goto done;});
+        if (mode == TCP_NO_RESPONSE) {
+            pj_ssize_t n = sizeof(hdr);
+
+            /* The stream should close on timeout without retransmitting. */
+            PJ_TEST_TRUE(tcp_readable(cfg, fd), NULL, {ret = -949; goto done;});
+            PJ_TEST_SUCCESS(pj_sock_recv(fd, &hdr, &n, 0),
+                            NULL, {ret = -950; goto done;});
+            PJ_TEST_EQ(n, 0, NULL, {ret = -951; goto done;});
+            PJ_TEST_EQ(client.last_status, PJNATH_ESTUNTIMEDOUT,
+                       NULL, {ret = -952; goto done;});
+            PJ_TEST_EQ(client.last_op, PJ_STUN_SOCK_BINDING_OP,
+                       NULL, {ret = -953; goto done;});
+            PJ_TEST_SUCCESS(pj_stun_sock_get_info(client.sock, &info),
+                            NULL, {ret = -954; goto done;});
+            goto done;
+        }
+        if (mode == TCP_EARLY_EOF)
+            break;
+        if (mode == TCP_BAD_LENGTH) {
+            hdr.length = pj_htons(0xfffc);
+            PJ_TEST_SUCCESS(tcp_send(fd, &hdr, sizeof(hdr)),
+                            NULL, {ret = -926; goto done;});
+            break;
+        }
+        pj_sockaddr_set_port(&mapped, (pj_uint16_t)(1000 + round));
+        PJ_TEST_SUCCESS(pj_stun_msg_create(client.pool,
+                                           PJ_STUN_BINDING_RESPONSE,
+                                           PJ_STUN_MAGIC, hdr.tsx_id, &msg),
+                        NULL, {ret = -927; goto done;});
+        PJ_TEST_SUCCESS(pj_stun_msg_add_sockaddr_attr(
+                            client.pool, msg, PJ_STUN_ATTR_XOR_MAPPED_ADDR,
+                            PJ_TRUE, &mapped, pj_sockaddr_get_len(&mapped)),
+                        NULL, {ret = -928; goto done;});
+        PJ_TEST_SUCCESS(pj_stun_msg_encode(msg, buf, sizeof(buf)/2, 0, NULL,
+                                           &len),
+                        NULL, {ret = -929; goto done;});
+
+        /* Fragment the header, then coalesce an unrelated reply with
+         * part of the matching reply, splitting the attribute as well.
+         */
+        pj_memcpy(buf + len, buf, len);
+        buf[8] ^= 1;
+        PJ_TEST_SUCCESS(tcp_send(fd, buf, 7),
+                        NULL, {ret = -930; goto done;});
+        handle_events(cfg, 50);
+        PJ_TEST_SUCCESS(tcp_send(fd, buf + 7, 2*len - 9),
+                        NULL, {ret = -931; goto done;});
+        handle_events(cfg, 50);
+        PJ_TEST_EQ(client.on_status_cnt, round, NULL,
+                   {ret = -932; goto done;});
+        PJ_TEST_SUCCESS(tcp_send(fd, buf + 2*len - 2, 2),
+                        NULL, {ret = -933; goto done;});
+        if (ice) {
+            pj_ice_sess_cand cand;
+            unsigned count = 1;
+            for (i=0; i<100 && pj_ice_strans_get_state(ice) !=
+                                PJ_ICE_STRANS_STATE_READY; ++i)
+                handle_events(cfg, 50);
+            PJ_TEST_EQ(pj_ice_strans_get_state(ice), PJ_ICE_STRANS_STATE_READY,
+                       NULL, {ret = -955; goto done;});
+            PJ_TEST_SUCCESS(pj_ice_strans_init_ice(ice,
+                                PJ_ICE_SESS_ROLE_CONTROLLING, NULL, NULL),
+                            NULL, {ret = -956; goto done;});
+            PJ_TEST_SUCCESS(pj_ice_strans_enum_cands(ice, 1, &count, &cand),
+                            NULL, {ret = -957; goto done;});
+            pj_sockaddr_set_port(&mapped, 9);
+            if (count != 1 || cand.type != PJ_ICE_CAND_TYPE_SRFLX ||
+                cand.transport != PJ_CAND_TCP_ACTIVE ||
+                pj_sockaddr_cmp(&cand.addr, &mapped) ||
+                pj_sockaddr_get_port(&cand.base_addr) == 9)
+            {
+                ret = -958;
+            }
+            goto done;
+        }
+        for (i=0; i<100 && client.on_status_cnt == round; ++i)
+            handle_events(cfg, 50);
+        PJ_TEST_EQ(client.on_status_cnt, round+1, NULL,
+                   {ret = -934; goto done;});
+        PJ_TEST_SUCCESS(client.last_status, NULL, {ret = -935; goto done;});
+        PJ_TEST_EQ(client.last_op, round ? PJ_STUN_SOCK_MAPPED_ADDR_CHANGE :
+                                          PJ_STUN_SOCK_BINDING_OP,
+                   NULL, {ret = -936; goto done;});
+        PJ_TEST_SUCCESS(pj_stun_sock_get_info(client.sock, &info),
+                        NULL, {ret = -937; goto done;});
+        PJ_TEST_EQ(pj_sockaddr_cmp(&info.discovery_addr, &local), 0,
+                   NULL, {ret = -938; goto done;});
+        PJ_TEST_NEQ(pj_sockaddr_get_port(&info.bound_addr),
+                    pj_sockaddr_get_port(&local), NULL,
+                    {ret = -939; goto done;});
+        PJ_TEST_EQ(pj_sockaddr_cmp(&info.mapped_addr, &mapped), 0,
+                   NULL, {ret = -940; goto done;});
+        PJ_TEST_EQ(pj_sockaddr_cmp(&info.srv_addr, &addr), 0,
+                   NULL, {ret = -941; goto done;});
+    }
+    pj_sock_close(fd);
+    fd = PJ_INVALID_SOCKET;
+    for (i=0; i<100 && client.sock; ++i)
+        handle_events(cfg, 50);
+    PJ_TEST_TRUE(!client.sock, NULL, {ret = -942; goto done;});
+    PJ_TEST_EQ(client.last_op, round ? PJ_STUN_SOCK_KEEP_ALIVE_OP :
+                                      PJ_STUN_SOCK_BINDING_OP,
+               NULL, {ret = -943; goto done;});
+    if (mode == TCP_BAD_LENGTH) {
+        PJ_TEST_EQ(client.last_status, PJNATH_EINSTUNMSGLEN,
+                   NULL, {ret = -944; goto done;});
+    }
+
+done:
+    if (ice)
+        pj_ice_strans_destroy(ice);
+    if (client.sock)
+        pj_stun_sock_destroy(client.sock);
+    if (fd != PJ_INVALID_SOCKET)
+        pj_sock_close(fd);
+    if (listener != PJ_INVALID_SOCKET)
+        pj_sock_close(listener);
+    if (res)
+        pj_dns_resolver_destroy(res, PJ_FALSE);
+    if (dns)
+        pj_dns_server_destroy(dns);
+    for (i=0; i<5; ++i)
+        handle_events(cfg, 20);
+    pj_pool_release(client.pool);
+    if (ret == 0) {
+        PJ_TEST_EQ(client.on_status_cnt,
+                   mode == TCP_DESTROY_PENDING || mode == TCP_ICE_ACTIVE ?
+                   0 : mode == TCP_BINDING ? 3 : 1, NULL, return -945);
+        PJ_TEST_EQ(client.on_rx_data_cnt, 0, NULL, return -946);
+    }
+    return ret;
+}
+#endif
+
 /*
  * Timeout test: scenario when no response is received from server
  */
@@ -1023,6 +1359,15 @@ int stun_sock_test(void)
         return -11;
 
     DO_TEST(alloc_failure_test(&app_sess.stun_cfg));
+#if PJ_HAS_TCP
+    DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_BINDING));
+    DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_ICE_ACTIVE));
+    DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_EARLY_EOF));
+    DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_BAD_LENGTH));
+    DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_CONNECT_FAILED));
+    DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_NO_RESPONSE));
+    DO_TEST(tcp_binding_test(&app_sess.stun_cfg, TCP_DESTROY_PENDING));
+#endif
 
     DO_TEST(timeout_test(&app_sess.stun_cfg, PJ_FALSE, USE_IPV6));
     DO_TEST(timeout_test(&app_sess.stun_cfg, PJ_TRUE, USE_IPV6));

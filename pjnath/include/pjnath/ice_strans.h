@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -321,7 +321,9 @@ typedef struct pj_ice_strans_stun_cfg
     pj_bool_t            ignore_stun_error;
 
     /**
-     * Type of connection to the STUN server.
+     * Type of connection to the STUN server and ICE peers. TCP Binding
+     * discovery yields an active server-reflexive candidate (port 9);
+     * it does not discover a mapping for the passive listener.
      *
      * Default is PJ_STUN_TP_UDP.
      */

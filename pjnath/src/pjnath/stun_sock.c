@@ -87,6 +87,14 @@ struct pj_stun_sock
 
     pj_sockaddr          srv_addr;      /* Resolved server addr     */
     pj_sockaddr          mapped_addr;   /* Our public address       */
+#if PJ_HAS_TCP
+    pj_activesock_t     *srv_sock;      /* STUN server, not an ICE peer */
+    pj_sock_t            srv_fd;
+    pj_sockaddr          discovery_addr;
+    pj_stun_tx_data     *srv_req;
+    pj_ioqueue_op_key_t  srv_send_key;
+    pj_timer_entry       connect_timer;
+#endif
 
     pj_dns_srv_async_query *q;          /* Pending DNS query        */
     pj_sock_t            sock_fd;       /* Socket descriptor        */
@@ -195,6 +203,10 @@ static void dns_srv_resolver_cb(void *user_data,
 
 /* Start sending STUN Binding request */
 static pj_status_t get_mapped_addr(pj_stun_sock *stun_sock);
+static pj_status_t start_binding(pj_stun_sock *stun_sock);
+#if PJ_HAS_TCP
+static void close_server(pj_stun_sock *sock);
+#endif
 
 /* Callback from active socket when incoming packet is received */
 static pj_bool_t on_data_recvfrom(pj_activesock_t *asock,
@@ -823,6 +835,19 @@ PJ_DEF(pj_status_t) pj_stun_sock_start( pj_stun_sock *stun_sock,
 
     pj_grp_lock_acquire(stun_sock->grp_lock);
 
+#if PJ_HAS_TCP
+    if (stun_sock->conn_type == PJ_STUN_TP_TCP &&
+        (stun_sock->is_destroying || stun_sock->q || stun_sock->srv_sock))
+    {
+        pj_grp_lock_release(stun_sock->grp_lock);
+        return PJ_EINVALIDOP;
+    }
+    if (stun_sock->conn_type == PJ_STUN_TP_TCP) {
+        pj_bzero(&stun_sock->discovery_addr, sizeof(stun_sock->discovery_addr));
+        pj_bzero(&stun_sock->mapped_addr, sizeof(stun_sock->mapped_addr));
+    }
+#endif
+
     /* Check whether the domain contains IP address */
     stun_sock->srv_addr.addr.sa_family = (pj_uint16_t)stun_sock->af;
     status = pj_inet_pton(stun_sock->af, domain,
@@ -835,7 +860,8 @@ PJ_DEF(pj_status_t) pj_stun_sock_start( pj_stun_sock *stun_sock,
      * will fallback to DNS A/AAAA when no SRV record is found.
      */
     if (status != PJ_SUCCESS && resolver) {
-        const pj_str_t res_name = pj_str("_stun._udp.");
+        const pj_str_t res_name = pj_str(stun_sock->conn_type == PJ_STUN_TP_TCP
+                                          ? "_stun._tcp." : "_stun._udp.");
         unsigned opt;
 
         pj_assert(stun_sock->q == NULL);
@@ -890,7 +916,7 @@ PJ_DEF(pj_status_t) pj_stun_sock_start( pj_stun_sock *stun_sock,
         pj_sockaddr_set_port(&stun_sock->srv_addr, (pj_uint16_t)default_port);
 
         /* Start sending Binding request */
-        status = get_mapped_addr(stun_sock);
+        status = start_binding(stun_sock);
         if (status != PJ_SUCCESS) {
             PJ_PERROR(4,(stun_sock->obj_name, status,
                          "Failed in sending Binding request"));
@@ -944,7 +970,12 @@ PJ_DEF(pj_status_t) pj_stun_sock_destroy(pj_stun_sock *stun_sock)
     /* The group lock may outlive the socket and the resolver (e.g. ICE) */
     if (stun_sock->q) {
         pj_dns_srv_cancel_query(stun_sock->q, PJ_FALSE);
+        stun_sock->q = NULL;
     }
+
+#if PJ_HAS_TCP
+    close_server(stun_sock);
+#endif
 
     if (stun_sock->active_sock != NULL) {
         stun_sock->sock_fd = PJ_INVALID_SOCKET;
@@ -1065,11 +1096,249 @@ static void dns_srv_resolver_cb(void *user_data,
     }
 
     /* Start sending Binding request */
-    stun_sock->last_err = get_mapped_addr(stun_sock);
+    stun_sock->last_err = start_binding(stun_sock);
 
     pj_grp_lock_release(stun_sock->grp_lock);
 }
 
+
+#if PJ_HAS_TCP
+static void close_server(pj_stun_sock *sock)
+{
+    if (!sock->srv_sock)
+        return;
+
+    pj_timer_heap_cancel_if_active(sock->stun_cfg.timer_heap,
+                                   &sock->connect_timer, 0);
+    pj_timer_heap_cancel_if_active(sock->stun_cfg.timer_heap,
+                                   &sock->ka_timer, 0);
+    /* An expired timer may already be waiting for the group lock. */
+    sock->ka_timer.id = 0;
+    pj_activesock_set_user_data(sock->srv_sock, NULL);
+    pj_activesock_close(sock->srv_sock);
+    sock->srv_sock = NULL;
+    sock->srv_fd = PJ_INVALID_SOCKET;
+    if (sock->srv_req) {
+        pj_stun_session_cancel_req(sock->stun_sess, sock->srv_req,
+                                   PJ_FALSE, PJ_ECANCELLED);
+        sock->srv_req = NULL;
+    }
+}
+
+static void server_failed(pj_stun_sock *sock, pj_status_t status)
+{
+    pj_stun_sock_op op = pj_sockaddr_has_addr(&sock->mapped_addr) ?
+                         PJ_STUN_SOCK_KEEP_ALIVE_OP : PJ_STUN_SOCK_BINDING_OP;
+
+    close_server(sock);
+    sess_fail(sock, op, status);
+}
+
+static pj_bool_t on_server_read(pj_activesock_t *asock, void *data,
+                                pj_size_t size, pj_status_t status,
+                                pj_size_t *remainder)
+{
+    pj_stun_sock *sock = (pj_stun_sock*)pj_activesock_get_user_data(asock);
+    pj_uint8_t *p = (pj_uint8_t*)data;
+    pj_bool_t active = PJ_FALSE;
+
+    if (!sock)
+        return PJ_FALSE;
+    pj_grp_lock_acquire(sock->grp_lock);
+    if (sock->srv_sock != asock)
+        goto done;
+
+    /* STUN over TCP uses the length in the STUN header, not RFC 4571. */
+    while (status == PJ_SUCCESS && size >= sizeof(pj_stun_msg_hdr)) {
+        pj_stun_msg_hdr hdr;
+        unsigned len, type;
+
+        pj_memcpy(&hdr, p, sizeof(hdr));
+        len = sizeof(hdr) + pj_ntohs(hdr.length);
+        if (len > sock->cfg.max_pkt_size || (len & 3)) {
+            status = PJNATH_EINSTUNMSGLEN;
+            break;
+        }
+        if (size < len)
+            break;
+
+        type = pj_ntohs(hdr.type);
+        if (sock->srv_req && PJ_STUN_IS_RESPONSE(type) &&
+            PJ_STUN_GET_METHOD(type) == PJ_STUN_BINDING_METHOD &&
+            pj_ntohl(hdr.magic) == PJ_STUN_MAGIC &&
+            pj_memcmp(hdr.tsx_id, sock->tsx_id, sizeof(hdr.tsx_id)) == 0)
+        {
+            status = pj_stun_session_on_rx_pkt(
+                         sock->stun_sess, p, len,
+                         PJ_STUN_IS_DATAGRAM | PJ_STUN_CHECK_PACKET,
+                         NULL, NULL, &sock->srv_addr,
+                         pj_sockaddr_get_len(&sock->srv_addr));
+            if (sock->srv_sock != asock)
+                goto done;
+        }
+        p += len;
+        size -= len;
+    }
+    if (status != PJ_SUCCESS) {
+        if (!sock->srv_req && sock->ka_interval < 0)
+            close_server(sock);
+        else
+            server_failed(sock, status);
+        goto done;
+    }
+
+    if (size && p != data)
+        pj_memmove(data, p, size);
+    *remainder = size;
+    active = PJ_TRUE;
+
+done:
+    pj_grp_lock_release(sock->grp_lock);
+    return active;
+}
+
+static pj_bool_t on_server_sent(pj_activesock_t *asock,
+                                pj_ioqueue_op_key_t *key, pj_ssize_t sent)
+{
+    pj_stun_sock *sock = (pj_stun_sock*)pj_activesock_get_user_data(asock);
+
+    PJ_UNUSED_ARG(key);
+    if (!sock)
+        return PJ_FALSE;
+    if (sent > 0)
+        return PJ_TRUE;
+
+    pj_grp_lock_acquire(sock->grp_lock);
+    if (sock->srv_sock == asock)
+        server_failed(sock, sent ? (pj_status_t)-sent : PJ_EEOF);
+    pj_grp_lock_release(sock->grp_lock);
+    return PJ_FALSE;
+}
+
+static pj_status_t server_connected(pj_stun_sock *sock, pj_status_t status)
+{
+    int len = sizeof(sock->discovery_addr);
+
+    pj_timer_heap_cancel_if_active(sock->stun_cfg.timer_heap,
+                                   &sock->connect_timer, 0);
+    sock->connect_timer.id = 0;
+    if (status == PJ_SUCCESS) {
+        status = pj_sock_getsockname(sock->srv_fd, &sock->discovery_addr,
+                                     &len);
+    }
+    if (status == PJ_SUCCESS) {
+        status = pj_activesock_start_read(sock->srv_sock, sock->pool,
+                                          sock->cfg.max_pkt_size, 0);
+    }
+    if (status == PJ_SUCCESS)
+        return get_mapped_addr(sock);
+
+    server_failed(sock, status);
+    return status;
+}
+
+static pj_bool_t on_server_connect(pj_activesock_t *asock, pj_status_t status)
+{
+    pj_stun_sock *sock = (pj_stun_sock*)pj_activesock_get_user_data(asock);
+    pj_bool_t active = PJ_FALSE;
+
+    if (!sock)
+        return PJ_FALSE;
+    pj_grp_lock_acquire(sock->grp_lock);
+    if (sock->srv_sock == asock)
+        active = server_connected(sock, status) == PJ_SUCCESS;
+    pj_grp_lock_release(sock->grp_lock);
+    return active;
+}
+
+static void server_connect_timeout(pj_timer_heap_t *th, pj_timer_entry *te)
+{
+    pj_stun_sock *sock = (pj_stun_sock*)te->user_data;
+
+    PJ_UNUSED_ARG(th);
+    pj_grp_lock_acquire(sock->grp_lock);
+    if (te->id && sock->srv_sock)
+        server_failed(sock, PJNATH_ESTUNTIMEDOUT);
+    pj_grp_lock_release(sock->grp_lock);
+}
+
+static pj_status_t connect_server(pj_stun_sock *sock)
+{
+    pj_activesock_cfg cfg;
+    pj_activesock_cb cb;
+    pj_sockaddr local;
+    int len = sizeof(local);
+    pj_status_t status;
+    pj_time_val timeout = {0, PJ_ICE_TCP_CONNECTION_TIMEOUT};
+
+    if (sock->cfg.max_pkt_size < sizeof(pj_stun_msg_hdr))
+        return PJ_ETOOSMALL;
+
+    /* Use the listener's interface but an independent ephemeral port. */
+    status = pj_sock_getsockname(sock->sock_fd, &local, &len);
+    if (status != PJ_SUCCESS)
+        return status;
+    pj_sockaddr_set_port(&local, 0);
+    status = pj_sock_socket(sock->af, pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(),
+                            0, &sock->srv_fd);
+    if (status != PJ_SUCCESS)
+        return status;
+    status = pj_sock_apply_qos2(sock->srv_fd, sock->cfg.qos_type,
+                                &sock->cfg.qos_params, 2, sock->obj_name,
+                                NULL);
+    if (status != PJ_SUCCESS && !sock->cfg.qos_ignore_error)
+        goto fail;
+    status = pj_sock_bind(sock->srv_fd, &local, len);
+    if (status != PJ_SUCCESS)
+        goto fail;
+
+    /* A single read operation preserves byte order and partial messages. */
+    pj_activesock_cfg_default(&cfg);
+    cfg.grp_lock = sock->grp_lock;
+    cfg.concurrency = 0;
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_connect_complete = &on_server_connect;
+    cb.on_data_read = &on_server_read;
+    cb.on_data_sent = &on_server_sent;
+    status = pj_activesock_create(sock->pool, sock->srv_fd, pj_SOCK_STREAM(),
+                                  &cfg, sock->stun_cfg.ioqueue, &cb, sock,
+                                  &sock->srv_sock);
+    if (status != PJ_SUCCESS)
+        goto fail;
+
+    pj_ioqueue_op_key_init(&sock->srv_send_key, sizeof(sock->srv_send_key));
+    pj_timer_entry_init(&sock->connect_timer, 0, sock, &server_connect_timeout);
+    status = pj_activesock_start_connect(sock->srv_sock, sock->pool,
+                                          &sock->srv_addr,
+                                          pj_sockaddr_get_len(&sock->srv_addr));
+    if (status == PJ_EPENDING) {
+        pj_time_val_normalize(&timeout);
+        status = pj_timer_heap_schedule_w_grp_lock(sock->stun_cfg.timer_heap,
+                                                   &sock->connect_timer,
+                                                   &timeout, 1, sock->grp_lock);
+        if (status == PJ_SUCCESS)
+            return PJ_EPENDING;
+    }
+    return status;
+
+fail:
+    pj_sock_close(sock->srv_fd);
+    return status;
+}
+#endif
+
+static pj_status_t start_binding(pj_stun_sock *sock)
+{
+#if PJ_HAS_TCP
+    if (sock->conn_type == PJ_STUN_TP_TCP) {
+        pj_status_t status = connect_server(sock);
+        if (status == PJ_EPENDING)
+            return PJ_SUCCESS;
+        return server_connected(sock, status);
+    }
+#endif
+    return get_mapped_addr(sock);
+}
 
 /* Start sending STUN Binding request */
 static pj_status_t get_mapped_addr(pj_stun_sock *stun_sock)
@@ -1088,16 +1357,28 @@ static pj_status_t get_mapped_addr(pj_stun_sock *stun_sock)
         goto on_error;
 
     /* Send request */
-    status=pj_stun_session_send_msg(stun_sock->stun_sess, INTERNAL_MSG_TOKEN,
-                                    PJ_FALSE, (stun_sock->conn_type == PJ_STUN_TP_UDP), &stun_sock->srv_addr,
-                                    pj_sockaddr_get_len(&stun_sock->srv_addr),
-                                    tdata);
+    status = pj_stun_session_send_msg(stun_sock->stun_sess, INTERNAL_MSG_TOKEN,
+                                      PJ_FALSE,
+                                      stun_sock->conn_type == PJ_STUN_TP_UDP,
+                                      &stun_sock->srv_addr,
+                                      pj_sockaddr_get_len(&stun_sock->srv_addr),
+                                      tdata);
     if (status != PJ_SUCCESS && status != PJ_EPENDING)
         goto on_error;
 
+#if PJ_HAS_TCP
+    if (stun_sock->conn_type == PJ_STUN_TP_TCP)
+        stun_sock->srv_req = tdata;
+#endif
     return PJ_SUCCESS;
 
 on_error:
+#if PJ_HAS_TCP
+    if (stun_sock->conn_type == PJ_STUN_TP_TCP) {
+        server_failed(stun_sock, status);
+        return status;
+    }
+#endif
     sess_fail(stun_sock, PJ_STUN_SOCK_BINDING_OP, status);
     return status;
 }
@@ -1114,6 +1395,11 @@ PJ_DEF(pj_status_t) pj_stun_sock_get_info( pj_stun_sock *stun_sock,
     pj_grp_lock_acquire(stun_sock->grp_lock);
 
     info->conn_type = stun_sock->conn_type;
+#if PJ_HAS_TCP
+    info->discovery_addr = stun_sock->discovery_addr;
+#else
+    pj_bzero(&info->discovery_addr, sizeof(info->discovery_addr));
+#endif
 
     /* Copy STUN server address and mapped address */
     pj_memcpy(&info->srv_addr, &stun_sock->srv_addr,
@@ -1688,10 +1974,9 @@ static pj_status_t sess_on_send_msg(pj_stun_session *sess,
 {
     pj_stun_sock *stun_sock;
     pj_ssize_t size;
-    pj_status_t status;
 
     stun_sock = (pj_stun_sock *) pj_stun_session_get_user_data(sess);
-    if (!stun_sock || !stun_sock->active_sock) {
+    if (!stun_sock || stun_sock->is_destroying || !stun_sock->active_sock) {
         /* We have been shutdown, but this callback may still get called
          * by retransmit timer.
          */
@@ -1703,29 +1988,17 @@ static pj_status_t sess_on_send_msg(pj_stun_session *sess,
 
     size = pkt_size;
     if (stun_sock->conn_type == PJ_STUN_TP_UDP) {
-	status = pj_activesock_sendto(stun_sock->active_sock,
-				      &stun_sock->int_send_key,pkt, &size, 0,
-				      dst_addr, addr_len);
+        return pj_activesock_sendto(stun_sock->active_sock,
+                                     &stun_sock->int_send_key, pkt, &size, 0,
+                                     dst_addr, addr_len);
     }
 #if PJ_HAS_TCP
-    else {
-	for (int i = 0 ; i <= stun_sock->incoming_nb; ++i) {
-	    if (stun_sock->incoming_socks[i].sock != NULL
-	    && !pj_sockaddr_cmp(&stun_sock->incoming_socks[i].addr, dst_addr)) {
-		status = pj_activesock_send(stun_sock->incoming_socks[i].sock,
-					    &stun_sock->int_send_key,
-					    pkt, &size, 0);
-		if (status != PJ_SUCCESS && status != PJ_EPENDING)
-		    PJ_PERROR(4,(stun_sock->obj_name, status,
-				 "Error sending answer on incoming_sock(s)"));
-	    }
-	}
-	/* last attempt */
-	status = pj_activesock_send(stun_sock->active_sock,
-				    &stun_sock->int_send_key, pkt, &size, 0);
+    if (stun_sock->srv_sock) {
+        return pj_activesock_send(stun_sock->srv_sock,
+                                   &stun_sock->srv_send_key, pkt, &size, 0);
     }
 #endif
-    return status;
+    return PJ_EINVALIDOP;
 }
 
 /* This callback is called by the STUN session when outgoing transaction
@@ -1743,12 +2016,18 @@ static void sess_on_request_complete(pj_stun_session *sess,
     const pj_stun_sockaddr_attr *mapped_attr;
     pj_stun_sock_op op;
     pj_bool_t mapped_changed;
-    pj_bool_t resched = PJ_TRUE;
 
     stun_sock = (pj_stun_sock *) pj_stun_session_get_user_data(sess);
-    if (!stun_sock)
+    if (!stun_sock || stun_sock->is_destroying)
         return;
 
+#if PJ_HAS_TCP
+    if (stun_sock->conn_type == PJ_STUN_TP_TCP) {
+        if (stun_sock->srv_req != tdata)
+            return;
+        stun_sock->srv_req = NULL;
+    }
+#endif
     PJ_UNUSED_ARG(tdata);
     PJ_UNUSED_ARG(token);
     PJ_UNUSED_ARG(src_addr);
@@ -1761,10 +2040,8 @@ static void sess_on_request_complete(pj_stun_session *sess,
         op = PJ_STUN_SOCK_BINDING_OP;
 
     /* Handle failure */
-    if (status != PJ_SUCCESS) {
-        resched = sess_fail(stun_sock, op, status);
-        goto on_return;
-    }
+    if (status != PJ_SUCCESS)
+        goto on_error;
 
     /* Get XOR-MAPPED-ADDRESS, or MAPPED-ADDRESS when XOR-MAPPED-ADDRESS
      * doesn't exist.
@@ -1779,8 +2056,8 @@ static void sess_on_request_complete(pj_stun_session *sess,
     }
 
     if (mapped_attr == NULL) {
-        resched = sess_fail(stun_sock, op, PJNATH_ESTUNNOMAPPEDADDR);
-        goto on_return;
+        status = PJNATH_ESTUNNOMAPPEDADDR;
+        goto on_error;
     }
 
     /* Determine if mapped address has changed, and save the new mapped
@@ -1805,12 +2082,19 @@ static void sess_on_request_complete(pj_stun_session *sess,
             op = PJ_STUN_SOCK_MAPPED_ADDR_CHANGE;
     }
 
-    /* Notify user */
-    resched = (*stun_sock->cb.on_status)(stun_sock, op, PJ_SUCCESS);
+    /* Notify user and restart the keep-alive timer. */
+    if ((*stun_sock->cb.on_status)(stun_sock, op, PJ_SUCCESS))
+        start_ka_timer(stun_sock);
+    return;
 
-on_return:
-    /* Start/restart keep-alive timer */
-    if (resched)
+on_error:
+#if PJ_HAS_TCP
+    if (stun_sock->conn_type == PJ_STUN_TP_TCP) {
+        server_failed(stun_sock, status);
+        return;
+    }
+#endif
+    if (sess_fail(stun_sock, op, status))
         start_ka_timer(stun_sock);
 }
 
@@ -1845,10 +2129,8 @@ static void ka_timer_cb(pj_timer_heap_t *th, pj_timer_entry *te)
     pj_grp_lock_acquire(stun_sock->grp_lock);
 
     /* Time to send STUN Binding request */
-    if (get_mapped_addr(stun_sock) != PJ_SUCCESS) {
-        pj_grp_lock_release(stun_sock->grp_lock);
-        return;
-    }
+    if (!stun_sock->is_destroying && te->id)
+        get_mapped_addr(stun_sock);
 
     /* Next keep-alive timer will be scheduled once the request
      * is complete.
