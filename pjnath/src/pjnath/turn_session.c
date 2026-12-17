@@ -156,6 +156,7 @@ struct pj_turn_session
     unsigned             perm_req_id;
     unsigned             perm_epoch;
     pj_size_t            software_len;
+    pj_bool_t            has_credential;
 
     struct conn_bind_t   conn_bind_free;
 
@@ -739,16 +740,21 @@ on_return:
 PJ_DEF(pj_status_t) pj_turn_session_set_credential(pj_turn_session *sess,
                                              const pj_stun_auth_cred *cred)
 {
+    pj_status_t status;
+
     PJ_ASSERT_RETURN(sess && cred, PJ_EINVAL);
     PJ_ASSERT_RETURN(sess->stun, PJ_EINVALIDOP);
 
     pj_grp_lock_acquire(sess->grp_lock);
 
-    pj_stun_session_set_credential(sess->stun, PJ_STUN_AUTH_LONG_TERM, cred);
+    status = pj_stun_session_set_credential(sess->stun,
+                                            PJ_STUN_AUTH_LONG_TERM, cred);
+    if (status == PJ_SUCCESS)
+        sess->has_credential = PJ_TRUE;
 
     pj_grp_lock_release(sess->grp_lock);
 
-    return PJ_SUCCESS;
+    return status;
 }
 
 
@@ -871,7 +877,7 @@ static pj_status_t perm_budget(const pj_turn_session *sess,
 {
     const pj_stun_req_cred_info *auth = &tdata->auth_info;
     pj_size_t lengths[4];
-    unsigned i, count = 0, size = sizeof(pj_stun_msg_hdr);
+    unsigned i, count, size = sizeof(pj_stun_msg_hdr);
 
     lengths[0] = sess->software_len;
     lengths[1] = auth->username.slen;
@@ -882,13 +888,14 @@ static pj_status_t perm_budget(const pj_turn_session *sess,
             if (lengths[i] > PJ_STUN_MAX_PKT_LEN)
                 return PJ_ETOOBIG;
             size += 4 + (((unsigned)lengths[i] + 3) & ~3u);
-            ++count;
         }
     }
-    if (auth->username.slen && auth->auth_key.slen) {
+    if (auth->username.slen && auth->auth_key.slen)
         size += sizeof(pj_stun_msgint_attr);
-        ++count;
-    }
+    /* A first challenge may arrive after an unauthenticated Allocate.
+     * STUN retries the same peer list with all four authentication TLVs.
+     */
+    count = (sess->has_credential ? 4 : 0) + (sess->software_len != 0);
     if (count >= PJ_STUN_MAX_ATTR)
         return PJ_ETOOMANY;
     if (size >= PJ_STUN_MAX_PKT_LEN)
@@ -930,13 +937,21 @@ PJ_DEF(pj_status_t) pj_turn_session_set_perm( pj_turn_session *sess,
         token = (void*)(pj_size_t)++sess->perm_req_id;
         status = perm_budget(sess, tdata, &slots, &bytes);
         while (status == PJ_SUCCESS && i < addr_cnt) {
-            struct perm_t *perm = lookup_perm(sess, &addr[i], PJ_FALSE);
-            unsigned size = 8 + pj_sockaddr_get_addr_len(&addr[i]);
+            struct perm_t *perm;
+            unsigned size;
 
+            if (addr[i].addr.sa_family != pj_AF_INET() &&
+                addr[i].addr.sa_family != pj_AF_INET6())
+            {
+                status = PJ_EINVAL;
+                break;
+            }
+            perm = lookup_perm(sess, &addr[i], PJ_FALSE);
             if (perm && perm->batch_id == batch_id) {
                 ++i;
                 continue;
             }
+            size = 8 + pj_sockaddr_get_addr_len(&addr[i]);
             if (!slots || bytes < size) {
                 if (!tdata->msg->attr_count)
                     status = PJ_ETOOBIG;

@@ -83,7 +83,7 @@ struct legacy_turn_test
 {
     pj_turn_session       *sess;
     pj_activesock_t       *sock;
-    pj_ioqueue_op_key_t    send_key;
+    pj_pool_t             *pool;
     pj_turn_state_t        state;
     unsigned               send_count;
     struct perm_probe     *probe;
@@ -127,6 +127,8 @@ static pj_status_t legacy_turn_send_pkt(pj_turn_session *sess,
 {
     struct legacy_turn_test *test =
         (struct legacy_turn_test *)pj_turn_session_get_user_data(sess);
+    pj_ioqueue_op_key_t *key = PJ_POOL_ZALLOC_T(test->pool,
+                                                pj_ioqueue_op_key_t);
     pj_ssize_t size = pkt_len;
 
     if (test->probe) {
@@ -158,7 +160,8 @@ static pj_status_t legacy_turn_send_pkt(pj_turn_session *sess,
         }
     }
     ++test->send_count;
-    return pj_activesock_sendto(test->sock, &test->send_key, pkt, &size, 0,
+    pj_ioqueue_op_key_init(key, sizeof(*key));
+    return pj_activesock_sendto(test->sock, key, pkt, &size, 0,
                                 dst_addr, addr_len);
 }
 
@@ -793,9 +796,10 @@ static int payload_send_test(pj_stun_config *stun_cfg,
                 if (status != PJ_EPENDING)
                     break;
             }
+            /* A full peer queue must not block TURN transactions. */
             if (!queued || status != PJ_EBUSY ||
                 pj_turn_sock_set_perm(sess->turn_sock, 1, &other, 0) !=
-                PJ_ETOOMANY)
+                PJ_SUCCESS)
             {
                 rc = -509; goto on_return;
             }
@@ -820,6 +824,30 @@ static int payload_send_test(pj_stun_config *stun_cfg,
             }
         }
 #endif
+    }
+
+    /* The mock stream server only decodes one message per read. Exercise
+     * TCP bursts with forced pending writes and cancel all but the head.
+     */
+    if (tp_type == PJ_TURN_TP_UDP ||
+        (!PJ_IOQUEUE_FAST_TRACK && tp_type == PJ_TURN_TP_TCP))
+    {
+        pj_sockaddr peers[64];
+        unsigned i;
+
+        for (i=0; i<PJ_ARRAY_SIZE(peers); ++i) {
+            peers[i] = peer_addr;
+            peers[i].ipv4.sin_addr.s_addr = pj_htonl(0xc0000201 + i);
+        }
+        if (pj_turn_sock_set_perm(sess->turn_sock, PJ_ARRAY_SIZE(peers),
+                                   peers, 1) != PJ_SUCCESS)
+        {
+            rc = -512;
+            goto on_return;
+        }
+        pj_turn_sock_clear_permissions(sess->turn_sock);
+        ice_turn_cancel_relay_writes(sess->turn_sock);
+        poll_events(stun_cfg, 100, PJ_FALSE);
     }
 
 on_return:
@@ -860,11 +888,16 @@ static int permission_test(pj_stun_config *cfg, struct legacy_turn_test *test,
         probe->peers != count)
         return -612;
     poll_events(cfg, 100, PJ_FALSE);
-    software.slen = PJ_STUN_MAX_PKT_LEN - 156;
+    software.slen = PJ_STUN_MAX_PKT_LEN;
     software.ptr = (char*)pj_pool_alloc(pool, software.slen);
     pj_memset(software.ptr, 's', software.slen);
     pj_bzero(probe, sizeof(*probe));
     probe->pool = pool;
+    if (pj_turn_session_set_software_name(test->sess, &software) ||
+        pj_turn_session_set_perm(test->sess, 1, peers, 1) != PJ_ETOOBIG ||
+        probe->requests)
+        return -617;
+    software.slen = PJ_STUN_MAX_PKT_LEN > 156 ? PJ_STUN_MAX_PKT_LEN - 156 : 1;
     if (pj_turn_session_set_software_name(test->sess, &software) ||
         pj_turn_session_set_perm(test->sess, 2 * count, peers, 1) ||
         probe->peers != count || probe->requests < 2)
@@ -953,7 +986,7 @@ static int legacy_callback_test(pj_stun_config *stun_cfg)
         rc = -604;
         goto on_return;
     }
-    pj_ioqueue_op_key_init(&test.send_key, sizeof(test.send_key));
+    test.pool = pool;
 
     pj_bzero(&turn_cb, sizeof(turn_cb));
     turn_cb.on_send_pkt = &legacy_turn_send_pkt;
@@ -1051,7 +1084,8 @@ static int legacy_callback_test(pj_stun_config *stun_cfg)
     status = pj_turn_session_sendto(test.sess, (const pj_uint8_t*)payload,
                                     sizeof(payload)-1, &peer_addr,
                                     pj_sockaddr_get_len(&peer_addr));
-    if (status != PJ_SUCCESS || test.send_count != before + 2 ||
+    if ((status != PJ_SUCCESS && status != PJ_EPENDING) ||
+        test.send_count != before + 2 ||
         !peer_received(stun_cfg, peer, payload))
     {
         rc = -616;
