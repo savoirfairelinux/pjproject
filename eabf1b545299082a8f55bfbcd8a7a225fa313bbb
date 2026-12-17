@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "9090fd8c_ca11f8cd",
+        "filename": "pjnath/src/pjnath/ice_strans.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 3388,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:49:10Z",
+      "side": 1,
+      "message": "[error] Line 3388: 🔴 `ice_turn_cancel_relay_writes()` synchronously reports cancellations to the application, which may stop and restart ICE as the new comment anticipates. After that callback returns, this handler continues into `sess_fail()` or `add_update_turn()` using the old allocation failure, potentially failing or modifying the newly started negotiation. Capture the ICE/session generation before cancellation and re-check it after callbacks before performing the remaining failure/retry handling.",
+      "revId": "eabf1b545299082a8f55bfbcd8a7a225fa313bbb",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
