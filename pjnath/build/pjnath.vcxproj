@@ -724,6 +724,7 @@
     <ClCompile Include="..\src\pjnath\errno.c" />
     <ClCompile Include="..\src\pjnath\ice_session.c" />
     <ClCompile Include="..\src\pjnath\ice_strans.c" />
+    <ClCompile Include="..\src\pjnath\ice_tcp.c" />
     <ClCompile Include="..\src\pjnath\nat_detect.c" />
     <ClCompile Include="..\src\pjnath\stun_auth.c" />
     <ClCompile Include="..\src\pjnath\stun_msg.c" />

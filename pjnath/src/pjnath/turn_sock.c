@@ -2057,7 +2057,7 @@ static pj_bool_t dataconn_active(tcp_data_conn_t *conn, pj_activesock_t *asock)
 static void dataconn_close(tcp_data_conn_t *conn)
 {
     pj_turn_sock *turn_sock = conn->turn_sock;
-    pj_bool_t notify = ice_tcp_cancel_writes(conn->writes, &conn->send_key);
+    pj_bool_t notify = ice_tcp_cancel_writes(conn->writes) == &conn->send_key;
 
     if (conn->asock)
         pj_activesock_close(conn->asock);

@@ -22,6 +22,7 @@ add_library(pjnath
   src/pjnath/errno.c
   src/pjnath/ice_session.c
   src/pjnath/ice_strans.c
+  src/pjnath/ice_tcp.c
   src/pjnath/nat_detect.c
   src/pjnath/stun_auth.c
   src/pjnath/stun_msg.c

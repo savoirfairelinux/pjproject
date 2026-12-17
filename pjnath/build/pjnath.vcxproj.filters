@@ -23,6 +23,9 @@
     <ClCompile Include="..\src\pjnath\ice_strans.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\pjnath\ice_tcp.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\pjnath\nat_detect.c">
       <Filter>Source Files</Filter>
     </ClCompile>
