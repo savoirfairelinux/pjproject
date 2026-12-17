@@ -28,6 +28,36 @@ libraries and all consumers, including static users and language bindings,
 with the matching headers and `config_site.h`. Do not symlink the old
 SONAME to the new libraries.
 
+### Migrating ICE and STUN callers
+
+This is also a **source** migration. For existing UDP applications:
+
+- Append `PJ_STUN_TP_UDP` to `pj_stun_session_create()`. In
+  `pj_stun_sock_create()`, insert it immediately after the address family.
+- Append `PJ_CAND_UDP` to `pj_ice_sess_add_cand()`. Set `transport` on
+  remote candidates when constructing them without the SDP parser.
+- Add the final `pj_bool_t app_data` parameter to `pj_ice_sess_cb.on_tx_pkt`.
+  It distinguishes application packets from internal checks and keepalives.
+  Zero-initialize callback structures before assigning their members.
+- Do not use `sizeof` on checklist arrays or retain pointers into them
+  across ICE updates. Checks and foundations are now allocated on demand.
+
+Use `pj_ice_strans_cfg_default()` and initialize each additional STUN
+transport with `pj_ice_strans_stun_cfg_default()`. Set `stun.conn_type`
+or `stun_tp[i].conn_type` to `PJ_STUN_TP_TCP` for direct TCP candidates.
+There is no global `protocol` override. For manual mappings, explicitly
+choose `PJ_CAND_TCP_ACTIVE` or `PJ_CAND_TCP_PASSIVE` in `tp_type`.
+For TURN, `conn_type` selects the server connection; independently set
+`alloc_param.peer_conn_type` to `PJ_TURN_TP_TCP` for a TCP relay.
+
+Use regular nomination (`opt.aggressive = PJ_FALSE`) for ICE-TCP as
+required by RFC 6544 section 8. Aggressive nomination can select different
+pairs if a preferred nomination arrives after the other peer has finished.
+TCP peer sends through the STUN socket API take the payload **without**
+an RFC 4571 prefix; the socket adds and removes framing. The `icedemo`
+sample accepts `--ice-tcp --regular`; `--turn-tcp` alone still requests
+a UDP relay over a TCP connection to TURN.
+
 ## Getting PJSIP
 
 - Main repository: https://github.com/pjsip/pjproject
