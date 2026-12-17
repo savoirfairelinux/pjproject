@@ -764,6 +764,13 @@ typedef struct pj_ice_sess_options
     /**
      * Specify whether to use aggressive nomination. This setting can only
      * be enabled when trickle ICE is disabled.
+     *
+     * Aggressive nomination can nominate multiple paths. ICE waits for
+     * higher-priority reciprocal UDP checks already in flight, up to their
+     * STUN transaction timeout. If a preferred nomination arrives only
+     * after the peer has completed ICE, the agents may still choose
+     * different pairs (e.g. IPv4 vs IPv6). Use regular nomination when
+     * both agents must agree on a single path.
      */
     pj_bool_t           aggressive;
 
