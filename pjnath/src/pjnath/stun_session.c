@@ -40,7 +40,6 @@ struct pj_stun_session
 
     pj_stun_auth_type    auth_type;
     pj_stun_auth_cred    cred;
-    int                  auth_retry;
     pj_str_t             next_nonce;
     pj_str_t             server_realm;
 
@@ -357,10 +356,8 @@ static pj_status_t handle_auth_challenge(pj_stun_session *sess,
     if (sess->auth_type != PJ_STUN_AUTH_LONG_TERM)
         return PJ_SUCCESS;
 
-    if (!PJ_STUN_IS_ERROR_RESPONSE(response->hdr.type)) {
-        sess->auth_retry = 0;
+    if (!PJ_STUN_IS_ERROR_RESPONSE(response->hdr.type))
         return PJ_SUCCESS;
-    }
 
     ea = (const pj_stun_errcode_attr*)
          pj_stun_msg_find_attr(response, PJ_STUN_ATTR_ERROR_CODE, 0);
@@ -384,25 +381,26 @@ static pj_status_t handle_auth_challenge(pj_stun_session *sess,
             return PJ_SUCCESS;
         }
 
-        /* Bail out if we've supplied the correct nonce */
-        if (pj_strcmp(&anonce->value, &sess->next_nonce)==0) {
+        /* Concurrent requests may receive the same replacement nonce. */
+        if (pj_strcmp(&anonce->value, &request->auth_info.nonce)==0) {
             return PJ_SUCCESS;
         }
 
         /* Bail out if we've tried too many */
-        if (++sess->auth_retry > 3) {
+        if (request->auth_retry >= 3) {
             PJ_LOG(4,(SNAME(sess), "Error: authentication failed (too "
                       "many retries)"));
             return PJ_SUCCESS;
         }
 
         /* Save next_nonce */
-        pj_strdup(sess->pool, &sess->next_nonce, &anonce->value);
+        if (pj_strcmp(&anonce->value, &sess->next_nonce) != 0)
+            pj_strdup(sess->pool, &sess->next_nonce, &anonce->value);
 
         /* Copy the realm from the response */
         arealm = (pj_stun_realm_attr*)
                  pj_stun_msg_find_attr(response, PJ_STUN_ATTR_REALM, 0);
-        if (arealm) {
+        if (arealm && pj_strcmp(&arealm->value, &sess->server_realm) != 0) {
             pj_strdup(sess->pool, &sess->server_realm, &arealm->value);
             while (sess->server_realm.slen &&
                     !sess->server_realm.ptr[sess->server_realm.slen-1])
@@ -411,12 +409,19 @@ static pj_status_t handle_auth_challenge(pj_stun_session *sess,
             }
         }
 
+        if (request->retry_request) {
+            status = request->retry_request(request);
+            *notify_user = status != PJ_SUCCESS;
+            return status;
+        }
+
         /* Create new request */
         status = pj_stun_session_create_req(sess, request->msg->hdr.type,
                                             request->msg->hdr.magic,
                                             NULL, &tdata);
         if (status != PJ_SUCCESS)
             return status;
+        tdata->auth_retry = request->auth_retry + 1;
 
         /* Duplicate all the attributes in the old request, except
          * USERNAME, REALM, M-I, and NONCE, which will be filled in
@@ -428,7 +433,8 @@ static pj_status_t handle_auth_challenge(pj_stun_session *sess,
             if (asrc->type == PJ_STUN_ATTR_USERNAME ||
                 asrc->type == PJ_STUN_ATTR_REALM ||
                 asrc->type == PJ_STUN_ATTR_MESSAGE_INTEGRITY ||
-                asrc->type == PJ_STUN_ATTR_NONCE)
+                asrc->type == PJ_STUN_ATTR_NONCE ||
+                asrc->type == PJ_STUN_ATTR_FINGERPRINT)
             {
                 continue;
             }
@@ -449,8 +455,6 @@ static pj_status_t handle_auth_challenge(pj_stun_session *sess,
         /* The request is being retried, no need to notify user. */
         *notify_user = PJ_FALSE;
 
-    } else {
-        sess->auth_retry = 0;
     }
 
     return PJ_SUCCESS;
@@ -1031,7 +1035,8 @@ PJ_DEF(pj_status_t) pj_stun_session_send_msg( pj_stun_session *sess,
         tdata->addr_len = addr_len;
         tdata->dst_addr = server;
 
-        /* Send the request! */
+        /* A send callback may cancel the outstanding requests. */
+        tsx_add(sess, tdata);
         status = pj_stun_client_tsx_send_msg(tdata->client_tsx, retransmit,
                                              tdata->pkt,
                                              (unsigned)tdata->pkt_size);
@@ -1040,9 +1045,6 @@ PJ_DEF(pj_status_t) pj_stun_session_send_msg( pj_stun_session *sess,
             LOG_ERR_(sess, "Error sending STUN request (pj_stun_client_tsx_send_msg", status);
             goto on_return;
         }
-
-        /* Add to pending request list */
-        tsx_add(sess, tdata);
 
     } else {
         /* Otherwise for non-request message, send directly to transport. */
@@ -1182,6 +1184,22 @@ PJ_DEF(pj_status_t) pj_stun_session_cancel_req( pj_stun_session *sess,
     pj_grp_lock_release(sess->grp_lock);
 
     return PJ_SUCCESS;
+}
+
+PJ_DEF(void) pj_stun_session_cancel_requests(pj_stun_session *sess,
+                                             unsigned type)
+{
+    pj_stun_tx_data *tdata;
+
+    PJ_ASSERT_ON_FAIL(sess && PJ_STUN_IS_REQUEST(type), return);
+    pj_grp_lock_acquire(sess->grp_lock);
+    for (tdata = sess->pending_request_list.next;
+         tdata != &sess->pending_request_list; tdata = tdata->next)
+    {
+        if (tdata->msg->hdr.type == type)
+            pj_stun_msg_destroy_tdata(sess, tdata);
+    }
+    pj_grp_lock_release(sess->grp_lock);
 }
 
 /*

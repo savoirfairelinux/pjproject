@@ -1928,7 +1928,8 @@ static pj_status_t setup_relay_perm(pj_ice_strans_comp *comp, unsigned idx,
     }
     if (count) {
         status = pj_turn_sock_set_perm(comp->turn[idx].sock, count, addrs,
-                                       PJ_ICE_ST_USE_TURN_PERMANENT_PERM);
+                                       PJ_ICE_ST_USE_TURN_PERMANENT_PERM |
+                                       PJ_TURN_PERM_IF_MISSING);
     }
     pj_pool_release(pool);
     return status;

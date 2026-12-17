@@ -906,10 +906,13 @@ static pj_status_t perm_budget(const pj_turn_session *sess,
 }
 
 
-PJ_DEF(pj_status_t) pj_turn_session_set_perm( pj_turn_session *sess,
-                                              unsigned addr_cnt,
-                                              const pj_sockaddr addr[],
-                                              unsigned options)
+static pj_status_t retry_permissions(const pj_stun_tx_data *request);
+
+static pj_status_t set_permissions(pj_turn_session *sess,
+                                   unsigned addr_cnt,
+                                   const pj_sockaddr addr[],
+                                   unsigned options,
+                                   unsigned auth_retry)
 {
     unsigned i = 0, batch_id, epoch;
     pj_status_t status = PJ_SUCCESS;
@@ -934,6 +937,8 @@ PJ_DEF(pj_status_t) pj_turn_session_set_perm( pj_turn_session *sess,
                                            PJ_STUN_MAGIC, NULL, &tdata);
         if (status != PJ_SUCCESS)
             break;
+        tdata->auth_retry = auth_retry;
+        tdata->retry_request = &retry_permissions;
         token = (void*)(pj_size_t)++sess->perm_req_id;
         status = perm_budget(sess, tdata, &slots, &bytes);
         while (status == PJ_SUCCESS && i < addr_cnt) {
@@ -947,7 +952,10 @@ PJ_DEF(pj_status_t) pj_turn_session_set_perm( pj_turn_session *sess,
                 break;
             }
             perm = lookup_perm(sess, &addr[i], PJ_FALSE);
-            if (perm && perm->batch_id == batch_id) {
+            if (perm && (perm->batch_id == batch_id ||
+                         (options & PJ_TURN_PERM_IF_MISSING)))
+            {
+                perm->renew |= options & 1;
                 ++i;
                 continue;
             }
@@ -964,14 +972,15 @@ PJ_DEF(pj_status_t) pj_turn_session_set_perm( pj_turn_session *sess,
                 break;
 
             perm = lookup_perm(sess, &addr[i], PJ_TRUE);
-            perm->renew = options & 1;
+            if (!auth_retry)
+                perm->renew = options & 1;
             perm->batch_id = batch_id;
             perm->req_token = token;
             bytes -= size;
             --slots;
             ++i;
         }
-        if (status == PJ_SUCCESS) {
+        if (status == PJ_SUCCESS && tdata->msg->attr_count) {
             status = pj_stun_session_send_msg(
                          sess->stun, token, PJ_FALSE,
                          sess->conn_type == PJ_TURN_TP_UDP, sess->srv_addr,
@@ -999,6 +1008,41 @@ PJ_DEF(pj_status_t) pj_turn_session_set_perm( pj_turn_session *sess,
     return status;
 }
 
+/* The new nonce may leave less room for peers. Rebatch only the addresses
+ * still owned by this request, preserving each permission's renewal policy.
+ */
+static pj_status_t retry_permissions(const pj_stun_tx_data *request)
+{
+    pj_turn_session *sess = (pj_turn_session*)
+                            pj_stun_session_get_user_data(request->sess);
+    pj_sockaddr *addrs = (pj_sockaddr*)pj_pool_alloc(
+                     request->pool, request->msg->attr_count * sizeof(*addrs));
+    unsigned i, count = 0;
+
+    for (i=0; i<request->msg->attr_count; ++i) {
+        const pj_stun_sockaddr_attr *attr =
+            (const pj_stun_sockaddr_attr*)request->msg->attr[i];
+        struct perm_t *perm;
+
+        if (attr->hdr.type != PJ_STUN_ATTR_XOR_PEER_ADDR)
+            continue;
+        perm = lookup_perm(sess, &attr->sockaddr, PJ_FALSE);
+        if (perm && perm->req_token == request->token)
+            pj_sockaddr_cp(&addrs[count++], &perm->addr);
+    }
+    if (!count)
+        return PJ_SUCCESS;
+    return set_permissions(sess, count, addrs, 0, request->auth_retry + 1);
+}
+
+PJ_DEF(pj_status_t) pj_turn_session_set_perm(pj_turn_session *sess,
+                                             unsigned addr_cnt,
+                                             const pj_sockaddr addr[],
+                                             unsigned options)
+{
+    return set_permissions(sess, addr_cnt, addr, options, 0);
+}
+
 PJ_DEF(void) pj_turn_session_clear_permissions(pj_turn_session *sess)
 {
     pj_hash_iterator_t it_buf, *it;
@@ -1006,6 +1050,8 @@ PJ_DEF(void) pj_turn_session_clear_permissions(pj_turn_session *sess)
     PJ_ASSERT_ON_FAIL(sess, return);
     pj_grp_lock_acquire(sess->grp_lock);
     ++sess->perm_epoch;
+    pj_stun_session_cancel_requests(sess->stun, PJ_STUN_CREATE_PERM_REQUEST);
+    pj_stun_session_cancel_requests(sess->stun, PJ_STUN_CHANNEL_BIND_REQUEST);
     it = pj_hash_first(sess->perm_table, &it_buf);
     while (it) {
         struct perm_t *perm = (struct perm_t*)
@@ -1505,9 +1551,11 @@ PJ_DEF(pj_status_t) pj_turn_session_on_rx_pkt2(
             prm->parsed_len = ((cd.length + 3) & (~3)) + sizeof(cd);
         }
 
-        /* Lookup channel */
+        /* A previous binding can still be live on the server after ICE
+         * restarts. Accept it only once this peer's IP is authorized again.
+         */
         ch = lookup_ch_by_chnum(sess, cd.ch_number);
-        if (!ch || !ch->bound) {
+        if (!ch || (!ch->bound && !lookup_perm(sess, &ch->addr, PJ_FALSE))) {
             status = PJ_ENOTFOUND;
             goto on_return;
         }

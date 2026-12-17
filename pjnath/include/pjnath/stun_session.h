@@ -407,6 +407,13 @@ struct pj_stun_tx_data
     const pj_sockaddr_t *dst_addr;      /**< Destination address.           */
 
     pj_timer_entry       res_timer;     /**< Response cache timer.          */
+
+    unsigned             auth_retry;    /**< Retries of this request.       */
+    /** Optional replacement for the default challenge retry. The session
+     * already has the new credentials. The callback must propagate the
+     * incremented retry count to each replacement request.
+     */
+    pj_status_t (*retry_request)(const pj_stun_tx_data *request);
 };
 
 /* msg_key is a copy of the message's transaction ID. */
@@ -726,6 +733,16 @@ PJ_DECL(pj_status_t) pj_stun_session_cancel_req(pj_stun_session *sess,
                                                 pj_stun_tx_data *tdata,
                                                 pj_bool_t notify,
                                                 pj_status_t status);
+
+/**
+ * Cancel pending requests of a specific STUN message type, including
+ * authentication retries, without delivering completion callbacks.
+ *
+ * @param sess      The STUN session.
+ * @param type      Request type, e.g. PJ_STUN_CREATE_PERM_REQUEST.
+ */
+PJ_DECL(void) pj_stun_session_cancel_requests(pj_stun_session *sess,
+                                              unsigned type);
 
 /**
  * Explicitly request retransmission of the request. Normally application

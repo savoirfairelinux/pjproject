@@ -614,9 +614,8 @@ PJ_DECL(pj_status_t) pj_turn_sock_alloc(pj_turn_sock *turn_sock,
  * @param addr_cnt      Number of IP addresses.
  * @param addr          Array of peer IP addresses. Only the address family
  *                      and IP address portion of the socket address matter.
- * @param options       Specify 1 to let the TURN client session automatically
- *                      renew the permission later when they are about to
- *                      expire.
+ * @param options       Specify 1 for automatic renewal. Optionally OR with
+ *                      #PJ_TURN_PERM_IF_MISSING to skip existing permissions.
  *
  * @return              PJ_SUCCESS if the operation has been successfully
  *                      issued, or the appropriate error code. Note that
