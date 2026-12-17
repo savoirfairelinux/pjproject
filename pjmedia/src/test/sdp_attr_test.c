@@ -270,6 +270,21 @@ static int ice_candidate_test(pj_pool_t *pool)
 
 
 #if PJ_HAS_TCP
+static const pj_uint8_t rtp_packet[12] = {0x80, 0, 0, 1};
+static const pj_uint8_t rtcp_packet[8] = {0x80, 201, 0, 1};
+
+static void ice_rx_rtp(void *user, void *pkt, pj_ssize_t len)
+{
+    if (len == sizeof(rtp_packet) && !pj_memcmp(pkt, rtp_packet, len))
+        *(unsigned*)user |= 1;
+}
+
+static void ice_rx_rtcp(void *user, void *pkt, pj_ssize_t len)
+{
+    if (len == sizeof(rtcp_packet) && !pj_memcmp(pkt, rtcp_packet, len))
+        *(unsigned*)user |= 2;
+}
+
 static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
                             pj_bool_t mixed)
 {
@@ -281,6 +296,8 @@ static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
     pjmedia_sdp_session *offer = NULL, *wire[2], *updated[2];
     pjmedia_sdp_attr *connection;
     unsigned ready = 0;
+    unsigned received[2] = {0, 0};
+    unsigned expected = components == 2 ? 3 : 1;
     unsigned i;
     int rc = 0;
 
@@ -399,6 +416,35 @@ static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
         }
     }
     PJ_TEST_EQ(ready, 3, NULL, {rc = -432; goto done;});
+    for (i=0; i<2; ++i) {
+        pjmedia_transport_info info;
+        pjmedia_sock_info *si = &info.sock_info;
+        pjmedia_transport_info_init(&info);
+        PJ_TEST_SUCCESS(pjmedia_transport_get_info(tp[1-i], &info), NULL,
+                        {rc = -440; goto done;});
+        PJ_TEST_SUCCESS(pjmedia_transport_attach(tp[i], &received[i],
+                        &si->rtp_addr_name, &si->rtcp_addr_name,
+                        pj_sockaddr_get_len(&si->rtp_addr_name),
+                        &ice_rx_rtp, &ice_rx_rtcp), NULL,
+                        {rc = -441; goto done;});
+    }
+    for (i=0; i<2; ++i) {
+        PJ_TEST_SUCCESS(pjmedia_transport_send_rtp(tp[i], rtp_packet,
+                        sizeof(rtp_packet)), NULL, {rc = -442; goto done;});
+        if (components == 2) {
+            PJ_TEST_SUCCESS(pjmedia_transport_send_rtcp(tp[i], rtcp_packet,
+                            sizeof(rtcp_packet)), NULL, {rc = -443; goto done;});
+        }
+    }
+    for (i=0; i<250 && (received[0] & received[1]) != expected; ++i) {
+        pj_time_val delay = {0, 20};
+        pj_timer_heap_poll(timer, NULL);
+        if (pj_ioqueue_poll(cfg->stun_cfg.ioqueue, &delay) < 0) {
+            rc = -444; goto done;
+        }
+    }
+    PJ_TEST_EQ(received[0] & received[1], expected, NULL,
+               {rc = -445; goto done;});
     for (i=0; i<2; ++i) {
         PJ_TEST_SUCCESS(pjmedia_transport_encode_sdp(tp[i], pool, updated[i],
                         i ? updated[0] : NULL, 0), NULL, {rc = -433; goto done;});
