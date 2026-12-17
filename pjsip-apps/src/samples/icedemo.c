@@ -20,6 +20,7 @@
 #include <pjlib.h>
 #include <pjlib-util.h>
 #include <pjnath.h>
+#include <pjmedia/transport_ice.h>
 
 
 #define THIS_FILE   "icedemo.c"
@@ -67,7 +68,7 @@ static struct app_t
         unsigned         comp_cnt;
         pj_sockaddr      def_addr[PJ_ICE_MAX_COMP];
         unsigned         cand_cnt;
-        pj_ice_sess_cand cand[PJ_ICE_ST_MAX_CAND];
+        pj_ice_sess_cand cand[PJ_ICE_MAX_CAND];
     } rem;
 
 } icedemo;
@@ -341,11 +342,8 @@ static pj_status_t icedemo_init(void)
     else
         icedemo.ice_cfg.opt.aggressive = PJ_TRUE;
 
-    /* Connection type to STUN server */
     if (icedemo.opt.ice_tcp)
-	icedemo.ice_cfg.stun.conn_type = PJ_STUN_TP_TCP;
-    else
-	icedemo.ice_cfg.stun.conn_type = PJ_STUN_TP_UDP;
+        icedemo.ice_cfg.stun.conn_type = PJ_STUN_TP_TCP;
 
     /* Configure STUN/srflx candidate resolution */
     if (icedemo.opt.stun_srv.slen) {
@@ -390,10 +388,10 @@ static pj_status_t icedemo_init(void)
         icedemo.ice_cfg.turn.auth_cred.data.static_cred.data = icedemo.opt.turn_password;
 
         /* Connection type to TURN server */
-        if (icedemo.opt.turn_tcp)
+        if (icedemo.opt.turn_tcp || icedemo.opt.ice_tcp)
             icedemo.ice_cfg.turn.conn_type = PJ_TURN_TP_TCP;
-        else
-            icedemo.ice_cfg.turn.conn_type = PJ_TURN_TP_UDP;
+        if (icedemo.opt.ice_tcp)
+            icedemo.ice_cfg.turn.alloc_param.peer_conn_type = PJ_TURN_TP_TCP;
 
         /* For this demo app, configure longer keep-alive time
          * so that it does't clutter the screen output.
@@ -533,38 +531,14 @@ static void icedemo_stop_session(void)
 static int print_cand(char buffer[], unsigned maxlen,
                       const pj_ice_sess_cand *cand)
 {
-    char ipaddr[PJ_INET6_ADDRSTRLEN];
     char *p = buffer;
     int printed;
 
-    PRINT("a=candidate:%.*s %u %s %u %s %u typ ",
-          (int)cand->foundation.slen,
-          cand->foundation.ptr,
-          (unsigned)cand->comp_id,
-	      cand->transport == PJ_CAND_UDP? "UDP" : "TCP",
-          cand->prio,
-          pj_sockaddr_print(&cand->addr, ipaddr,
-                            sizeof(ipaddr), 0),
-          (unsigned)pj_sockaddr_get_port(&cand->addr));
-
-    PRINT("%s\n",
-          pj_ice_get_cand_type_name(cand->type));
-
-    if (cand->transport != PJ_CAND_UDP) {
-	PRINT(" tcptype");
-	switch (cand->transport) {
-	case PJ_CAND_TCP_ACTIVE:
-	    PRINT(" active");
-	    break;
-	case PJ_CAND_TCP_PASSIVE:
-	    PRINT(" passive");
-	    break;
-	case PJ_CAND_TCP_SO:
-	default:
-	    PRINT(" so");
-	    break;
-	}
-    }
+    PRINT("a=candidate:");
+    printed = pjmedia_ice_print_cand(p, (int)(maxlen - (p-buffer)), cand);
+    if (printed < 0)
+        return -PJ_ETOOSMALL;
+    p += printed;
     PRINT("\n");
 
     if (p == buffer+maxlen)
@@ -633,23 +607,14 @@ static int encode_session(char buffer[], unsigned maxlen)
                                     sizeof(ipaddr), 0));
         }
 
-        if (cand[0].transport != PJ_CAND_UDP) {
+        if (comp == 0 && cand[0].transport != PJ_CAND_UDP) {
             /** RFC 6544, Section 4.5:
              * If the default candidate is TCP-based, the agent MUST include the
              * a=setup and a=connection attributes from RFC 4145 [RFC4145],
              * following the procedures defined there as if ICE were not in use.
              */
-            PRINT("a=setup:");
-            switch (cand[0].transport) {
-            case PJ_CAND_TCP_ACTIVE:
-            PRINT("active\n");
-            break;
-            case PJ_CAND_TCP_PASSIVE:
-            PRINT("passive\n");
-            break;
-            default:
-            return PJ_EINVALIDOP;
-            }
+            PRINT("a=setup:%s\n", cand[0].transport == PJ_CAND_TCP_ACTIVE ?
+                                  "active" : "passive");
             PRINT("a=connection:new\n");
         }
 
@@ -683,7 +648,7 @@ static int encode_session(char buffer[], unsigned maxlen)
  */
 static void icedemo_show_ice(void)
 {
-    static char buffer[1000];
+    static char buffer[1024 + PJ_ICE_MAX_CAND * 256];
     int len;
 
     if (icedemo.icest == NULL) {
@@ -754,7 +719,7 @@ static void icedemo_show_ice(void)
  */
 static void icedemo_input_remote(void)
 {
-    char linebuf[120];
+    char linebuf[288];
     unsigned media_cnt = 0;
     unsigned comp0_port = 0;
     char     comp0_addr[80];
@@ -786,6 +751,8 @@ static void icedemo_input_remote(void)
 
         if (len==0)
             break;
+        if (len < 3 || line[1] != '=')
+            continue;
 
         /* Ignore subsequent media descriptors */
         if (media_cnt > 1)
@@ -803,7 +770,7 @@ static void icedemo_input_remote(void)
                     break;
                 }
 
-                cnt = sscanf(line+2, "%s %s RTP/", media, portstr);
+                cnt = sscanf(line+2, "%31s %31s RTP/", media, portstr);
                 if (cnt != 2) {
                     PJ_LOG(1,(THIS_FILE, "Error parsing media line"));
                     goto on_error;
@@ -818,7 +785,7 @@ static void icedemo_input_remote(void)
                 int cnt;
                 char c[32], net[32], ip[80];
 
-                cnt = sscanf(line+2, "%s %s %s", c, net, ip);
+                cnt = sscanf(line+2, "%31s %31s %79s", c, net, ip);
                 if (cnt != 3) {
                     PJ_LOG(1,(THIS_FILE, "Error parsing connection line"));
                     goto on_error;
@@ -830,6 +797,8 @@ static void icedemo_input_remote(void)
         case 'a':
             {
                 char *attr = strtok(line+2, ": \t\r\n");
+                if (!attr || attr + strlen(attr) >= line + len)
+                    continue;
                 if (strcmp(attr, "ice-ufrag")==0) {
                     pj_ansi_strxcpy(icedemo.rem.ufrag, attr+strlen(attr)+1,
                                     sizeof(icedemo.rem.ufrag));
@@ -844,7 +813,7 @@ static void icedemo_input_remote(void)
                     pj_str_t tmp_addr;
                     pj_status_t status;
 
-                    cnt = sscanf(val, "%d IN %s %s", &port, net, ip);
+                    cnt = sscanf(val, "%d IN %31s %63s", &port, net, ip);
                     if (cnt != 3) {
                         PJ_LOG(1,(THIS_FILE, "Error parsing rtcp attribute"));
                         goto on_error;
@@ -866,84 +835,23 @@ static void icedemo_input_remote(void)
                     pj_sockaddr_set_port(&icedemo.rem.def_addr[1], (pj_uint16_t)port);
 
                 } else if (strcmp(attr, "candidate")==0) {
-                    char *sdpcand = attr+strlen(attr)+1;
-                    int af, cnt;
-                    char foundation[32], transport[12], ipaddr[80], type[32], tcp_type[32];
-                    pj_str_t tmpaddr;
-                    int comp_id, prio, port;
+                    pj_str_t value;
                     pj_ice_sess_cand *cand;
                     pj_status_t status;
-                    pj_bool_t is_tcp = PJ_FALSE;
 
-                    cnt = sscanf(sdpcand, "%s %d %s %d %s %d typ %s tcptype %s\n",
-                                 foundation,
-                                 &comp_id,
-                                 transport,
-                                 &prio,
-                                 ipaddr,
-                                 &port,
-                                 type,
-                                 tcp_type);
-                    if (cnt != 7 && cnt != 8) {
-                        PJ_LOG(1, (THIS_FILE, "error: Invalid ICE candidate line"));
+                    if (icedemo.rem.cand_cnt >= PJ_ARRAY_SIZE(icedemo.rem.cand))
+                    {
+                        PJ_LOG(1,(THIS_FILE, "Too many candidates"));
                         goto on_error;
                     }
-
-                    if (strcmp(transport, "TCP") == 0) {
-                        is_tcp = PJ_TRUE;
-                    }
-
+                    value = pj_str(attr + strlen(attr) + 1);
                     cand = &icedemo.rem.cand[icedemo.rem.cand_cnt];
-                    pj_bzero(cand, sizeof(*cand));
-
-                    if (strcmp(type, "host")==0)
-                        cand->type = PJ_ICE_CAND_TYPE_HOST;
-                    else if (strcmp(type, "srflx")==0)
-                        cand->type = PJ_ICE_CAND_TYPE_SRFLX;
-                    else if (strcmp(type, "relay")==0)
-                        cand->type = PJ_ICE_CAND_TYPE_RELAYED;
-                    else {
-                        PJ_LOG(1, (THIS_FILE, "Error: invalid candidate type '%s'",
-                                   type));
+                    status = pjmedia_ice_parse_cand(icedemo.pool, &value, cand);
+                    if (status != PJ_SUCCESS || cand->comp_id > PJ_ICE_MAX_COMP)
+                    {
+                        PJ_LOG(1,(THIS_FILE, "Invalid ICE candidate"));
                         goto on_error;
                     }
-
-                    if (is_tcp) {
-                        if (strcmp(tcp_type, "active") == 0)
-                            cand->transport = PJ_CAND_TCP_ACTIVE;
-                        else if (strcmp(tcp_type, "passive") == 0)
-                            cand->transport = PJ_CAND_TCP_PASSIVE;
-                        else if (strcmp(tcp_type, "so") == 0)
-                            cand->transport = PJ_CAND_TCP_SO;
-                        else {
-                            PJ_LOG(1, (THIS_FILE,
-                                "Error: invalid transport type '%s'",
-                                tcp_type));
-                            goto on_error;
-                        }
-                    } else {
-                        cand->transport = PJ_CAND_UDP;
-                    }
-
-                    cand->comp_id = (pj_uint8_t)comp_id;
-                    pj_strdup2(icedemo.pool, &cand->foundation, foundation);
-                    cand->prio = prio;
-
-                    if (strchr(ipaddr, ':'))
-                        af = pj_AF_INET6();
-                    else
-                        af = pj_AF_INET();
-
-                    tmpaddr = pj_str(ipaddr);
-                    pj_sockaddr_init(af, &cand->addr, NULL, 0);
-                    status = pj_sockaddr_set_str_addr(af, &cand->addr, &tmpaddr);
-                    if (status != PJ_SUCCESS) {
-                        PJ_LOG(1,(THIS_FILE, "Error: invalid IP address '%s'",
-                                  ipaddr));
-                        goto on_error;
-                    }
-
-                    pj_sockaddr_set_port(&cand->addr, (pj_uint16_t)port);
 
                     ++icedemo.rem.cand_cnt;
 
@@ -1236,6 +1144,9 @@ static void icedemo_usage()
     puts(" --nameserver, -n IP       Configure nameserver to activate DNS SRV");
     puts("                           resolution");
     puts(" --max-host, -H N          Set max number of host candidates to N");
+#if PJ_HAS_TCP
+    puts(" --ice-tcp, -C             Gather TCP candidates (including relays)");
+#endif
     puts(" --regular, -R             Use regular nomination (default aggressive)");
     puts(" --log-file, -L FILE       Save output to log FILE");
     puts(" --help, -h                Display this screen.");
@@ -1270,11 +1181,13 @@ int main(int argc, char *argv[])
         { "stun-srv",           1, 0, 's'},
         { "turn-srv",           1, 0, 't'},
         { "turn-tcp",           0, 0, 'T'},
+        { "ice-tcp",            0, 0, 'C'},
         { "turn-username",      1, 0, 'u'},
         { "turn-password",      1, 0, 'p'},
         { "turn-fingerprint",   0, 0, 'F'},
         { "regular",            0, 0, 'R'},
         { "log-file",           1, 0, 'L'},
+        { NULL,                 0, 0, 0}
     };
     int c, opt_id;
     pj_status_t status;
@@ -1282,7 +1195,8 @@ int main(int argc, char *argv[])
     icedemo.opt.comp_cnt = 1;
     icedemo.opt.max_host = -1;
 
-    while((c=pj_getopt_long(argc,argv, "c:n:s:t:u:p:H:L:hTFR", long_options, &opt_id))!=-1) {
+    while ((c=pj_getopt_long(argc, argv, "c:n:s:t:u:p:H:L:hTCFR",
+                             long_options, &opt_id)) != -1) {
         switch (c) {
         case 'c':
             icedemo.opt.comp_cnt = atoi(pj_optarg);
@@ -1309,6 +1223,14 @@ int main(int argc, char *argv[])
         case 'T':
             icedemo.opt.turn_tcp = PJ_TRUE;
             break;
+        case 'C':
+#if PJ_HAS_TCP
+            icedemo.opt.ice_tcp = PJ_TRUE;
+            break;
+#else
+            puts("ICE-TCP is disabled in this build");
+            return 1;
+#endif
         case 'u':
             icedemo.opt.turn_username = pj_str(pj_optarg);
             break;
