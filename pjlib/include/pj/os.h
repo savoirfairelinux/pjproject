@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -419,6 +419,9 @@ PJ_DECL(pj_status_t) pj_thread_resume(pj_thread_t *thread);
 /**
  * Get the current thread.
  *
+ * On Unix and Windows, this registers an external thread on first use
+ * if it has not already been registered explicitly.
+ *
  * On a backend that implements PJ_HAS_THREADS being disabled, PJLIB assumes
  * that it is accessed by one thread only, the main thread, and cannot tell
  * threads apart. This function then always returns the handle of that thread,
@@ -427,7 +430,7 @@ PJ_DECL(pj_status_t) pj_thread_resume(pj_thread_t *thread);
  * the setting is not honoured, such as on Windows, it keeps returning the
  * thread it is actually called from.
  *
- * @return Thread handle of current thread.
+ * @return Thread handle of current thread, or NULL if registration fails.
  */
 PJ_DECL(pj_thread_t*) pj_thread_this(void);
 

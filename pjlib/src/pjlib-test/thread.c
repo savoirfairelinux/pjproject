@@ -116,6 +116,19 @@ static int thread_proc(void *data)
         return -1;
     }
 
+    /* Exercise first-use registration on each concurrent worker. */
+    if (!unregister_test_flag) {
+        rc = pj_thread_unregister();
+        if (rc != PJ_SUCCESS || pj_thread_is_registered())
+            return -1;
+        this_thread = pj_thread_this();
+        if (!this_thread || !pj_thread_is_registered() ||
+            this_thread != pj_thread_this())
+        {
+            return -1;
+        }
+    }
+
     /* reregister on the initial thread descriptor to check 
      * reregistered descriptor is joinable
      */

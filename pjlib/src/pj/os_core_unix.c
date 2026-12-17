@@ -1058,18 +1058,6 @@ PJ_DEF(pj_status_t) pj_thread_resume(pj_thread_t *p)
 #endif
 }
 
-#if PJ_DARWINOS
-static pthread_key_t key;
-static pthread_once_t key_once = PTHREAD_ONCE_INIT;
-
-static void
-make_key()
-{
-	(void) pthread_key_create(&key, free);
-}
-#endif
-
-
 /*
  * pj_thread_this()
  */
@@ -1079,26 +1067,10 @@ PJ_DEF(pj_thread_t*) pj_thread_this(void)
     pj_thread_t *rec = (pj_thread_t*)pj_thread_local_get(thread_tls_id);
 
     if (rec == NULL) {
+        static __thread pj_thread_desc desc;
 
-	static pj_thread_t* dummy;
-
-#if PJ_DARWINOS
-	(void) pthread_once(&key_once, make_key);
-
-	pj_thread_t* desc;
-
-	if ((desc = pthread_getspecific(key)) == NULL) {
-		desc = malloc(sizeof(pj_thread_desc));
-		pj_bzero(desc, sizeof(pj_thread_desc));
-		(void) pthread_setspecific(key, desc);
-	}
-#else
-	static __thread pj_thread_desc desc;
-#endif
-
-	pj_thread_register(NULL, (long*)desc, &dummy);
-
-	rec = (pj_thread_t*)pj_thread_local_get(thread_tls_id);
+        if (pj_thread_register(NULL, desc, &rec) != PJ_SUCCESS)
+            return NULL;
     }
 
     /*
