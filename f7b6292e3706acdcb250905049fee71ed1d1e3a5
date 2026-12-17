@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "b68ded30_9089eb30",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2315,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:30:45Z",
+      "side": 1,
+      "message": "[warning] Line 2315: 🟡 When the checklist is full and its lowest-priority check has succeeded, this rejects every new pair, including a trickled pair that outranks an existing non-succeeded check. Preserve the succeeded pair, but consider evicting an eligible non-succeeded check before dropping the new pair; otherwise higher-priority alternatives are never considered at capacity.",
+      "revId": "f7b6292e3706acdcb250905049fee71ed1d1e3a5",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
