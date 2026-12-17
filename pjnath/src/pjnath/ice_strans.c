@@ -69,8 +69,6 @@ enum tp_type
 #   define RELAY_PREF  ((1 << PJ_ICE_LOCAL_PREF_BITS) - 1)
 #endif
 
-#define MAX_RTP_SIZE 65536
-
 /* The candidate type preference when STUN candidate is used */
 static pj_uint8_t srflx_pref_table[PJ_ICE_CAND_TYPE_MAX] =
 {
@@ -257,7 +255,6 @@ struct pj_ice_strans
                                                signalled end of candidate? */
     pj_bool_t                loc_cand_end;/**< Trickle ICE: local has
                                                signalled end of candidate? */
-    pj_uint8_t               rtp_pkt[MAX_RTP_SIZE];
 };
 
 
@@ -2156,9 +2153,6 @@ static pj_status_t send_data(pj_ice_strans *ice_st,
         }
     }
 
-    def_cand = &comp->cand_list[comp->default_cand];
-    pj_bool_t add_header = def_cand->transport != PJ_CAND_UDP &&
-                           def_cand->type == PJ_ICE_CAND_TYPE_RELAYED;
     /* If ICE is available, send data with ICE. If ICE nego is not completed
      * yet, use the default candidate until a valid pair exists. Never
      * redirect a failed send on a valid path to the SDP destination.
@@ -2174,34 +2168,8 @@ static pj_status_t send_data(pj_ice_strans *ice_st,
         }
     }
 
+    def_cand = &comp->cand_list[comp->default_cand];
     pj_grp_lock_release(ice_st->grp_lock);
-
-    /* TCP, add header */
-    if (add_header) {
-	/*
-	 * RFC6544 ICE requires an agent to demultiplex STUN and
-	 * application-layer traffic, since they appear on the same port.  This
-	 * demultiplexing is described in [RFC5245] and is done using the magic
-	 * cookie and other fields of the message.  Stream-oriented transports
-	 * introduce another wrinkle, since they require a way to frame the
-	 * connection so that the application and STUN packets can be extracted
-	 * in order to differentiate STUN packets from application-layer
-	 * traffic.  For this reason, TCP media streams utilizing ICE use the
-	 * basic framing provided in RFC 4571 [RFC4571], even if the application
-	 * layer protocol is not RTP.
-	 */
-        if (data_len > sizeof(ice_st->rtp_pkt) - 2) {
-            status = PJ_ETOOBIG;
-            goto on_return;
-        }
-	pj_uint8_t header_1 = data_len % 256;
-	pj_uint8_t header_0 = data_len >> 8;
-	pj_memcpy(&ice_st->rtp_pkt, &(header_0), sizeof(pj_uint8_t));
-	pj_memcpy(&ice_st->rtp_pkt[1], &(header_1), sizeof(pj_uint8_t));
-	pj_memcpy(&ice_st->rtp_pkt[2], (unsigned char *)data, data_len);
-	buf = &ice_st->rtp_pkt;
-	data_len += 2;
-    }
 
     if (def_cand->status == PJ_SUCCESS) {
         unsigned tp_idx = GET_TP_IDX(def_cand->transport_id);
@@ -2577,32 +2545,6 @@ static pj_status_t ice_tx_pkt(pj_ice_sess *ice,
                pj_sockaddr_print(dst_addr, daddr, sizeof(daddr), 2),
                pj_sockaddr_get_port(dst_addr),
                tp_typ));
-
-    /* TCP, add header */
-    if (tp_typ == TP_TURN &&
-        ice_st->cfg.turn_tp[tp_idx].alloc_param.peer_conn_type == PJ_TURN_TP_TCP) {
-	/*
-	 * RFC6544 ICE requires an agent to demultiplex STUN and
-	 * application-layer traffic, since they appear on the same port.  This
-	 * demultiplexing is described in [RFC5245] and is done using the magic
-	 * cookie and other fields of the message.  Stream-oriented transports
-	 * introduce another wrinkle, since they require a way to frame the
-	 * connection so that the application and STUN packets can be extracted
-	 * in order to differentiate STUN packets from application-layer
-	 * traffic.  For this reason, TCP media streams utilizing ICE use the
-	 * basic framing provided in RFC 4571 [RFC4571], even if the application
-	 * layer protocol is not RTP.
-	 */
-        if (size > sizeof(ice_st->rtp_pkt) - 2)
-            return PJ_ETOOBIG;
-	pj_uint8_t header_1 = size % 256;
-	pj_uint8_t header_0 = size >> 8;
-	pj_memcpy(&ice_st->rtp_pkt, &(header_0), sizeof(pj_uint8_t));
-	pj_memcpy(&ice_st->rtp_pkt[1], &(header_1), sizeof(pj_uint8_t));
-	pj_memcpy(&ice_st->rtp_pkt[2], (unsigned char *)pkt, size);
-	buf = &ice_st->rtp_pkt;
-	size += 2;
-    }
 
     if (tp_typ == TP_TURN) {
         if (comp->turn[tp_idx].sock) {

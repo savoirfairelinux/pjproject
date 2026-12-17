@@ -27,6 +27,7 @@ pj_ioqueue_op_key_t *ice_tcp_sent(pj_activesock_t *sock,
 pj_bool_t ice_tcp_cancel_writes(ice_tcp_write *writes,
                                 pj_ioqueue_op_key_t *app_key);
 void ice_tcp_frame_turn(pj_turn_sock *sock);
+void ice_tcp_reset_turn(pj_turn_sock *sock);
 
 #if PJ_HAS_TCP
 /* A checklist entry can move, and its request may have been replaced

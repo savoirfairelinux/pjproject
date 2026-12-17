@@ -42,18 +42,19 @@ enum { MAX_BIND_RETRY = 100 };
 #define INIT    0x1FFFFFFF
 
 enum {
-    DATACONN_STATE_NULL,
+    DATACONN_STATE_CONNECTING,
     DATACONN_STATE_INITSOCK,
     DATACONN_STATE_CONN_BINDING,
     DATACONN_STATE_READY,
 };
 
-/* This structure describe data connection of TURN TCP allocations
- * (RFC 6062).
- */
+/* Data connection of a TURN TCP allocation (RFC 6062). */
 typedef struct tcp_data_conn_t
 {
-    pj_pool_t            *pool;
+    pj_pool_t           *pool;
+    pj_grp_lock_t       *grp_lock;
+    unsigned             slot;
+    struct tcp_data_conn_t *pending_next;
 
     pj_uint32_t          id;            /* Connection ID.               */
     int                  state;         /* Connection state.            */
@@ -63,11 +64,11 @@ typedef struct tcp_data_conn_t
     pj_activesock_t     *asock;         /* Active socket.               */
     pj_ioqueue_op_key_t  send_key;
     pj_ioqueue_op_key_t  control_send_key;
-    pj_ioqueue_op_key_t  int_send_key;
+    pj_bool_t            app_pending;
 
     pj_turn_sock        *turn_sock;     /* TURN socket parent.          */
-    unsigned             gen;           /* Bumped by dataconn_cleanup() */
     ice_tcp_reader       reader;
+    ice_tcp_write       *writes;
 } tcp_data_conn_t;
 
 
@@ -111,9 +112,9 @@ struct pj_turn_sock
     unsigned             send_overhead;
 
     /* Data connection, when peer_conn_type==PJ_TURN_TP_TCP (RFC 6062) */
-    unsigned             data_conn_cnt;
     pj_bool_t            ice_framing;
-    tcp_data_conn_t      data_conn[PJ_TURN_MAX_TCP_CONN_CNT];
+    tcp_data_conn_t     *data_conn[PJ_TURN_MAX_TCP_CONN_CNT];
+    tcp_data_conn_t     *pending;
 
 };
 
@@ -215,6 +216,12 @@ static pj_bool_t dataconn_on_data_sent(pj_activesock_t *asock,
                                        pj_ssize_t sent);
 static pj_bool_t dataconn_on_connect_complete(pj_activesock_t *asock,
                                               pj_status_t status);
+static pj_status_t dataconn_create(pj_turn_sock *turn_sock,
+                                   pj_uint32_t id,
+                                   const pj_sockaddr_t *peer_addr,
+                                   unsigned addr_len,
+                                   tcp_data_conn_t **p_conn);
+static pj_status_t dataconn_request(tcp_data_conn_t *conn);
 static void dataconn_cleanup(tcp_data_conn_t *conn);
 
 static void turn_sock_on_destroy(void *comp);
@@ -422,8 +429,6 @@ static void turn_sock_on_destroy(void *comp)
 
 static void destroy(pj_turn_sock *turn_sock)
 {
-    unsigned i;
-
     PJ_LOG(4,(turn_sock->obj_name, "TURN socket destroy request, ref_cnt=%d",
               pj_grp_lock_get_ref(turn_sock->grp_lock)));
 
@@ -444,10 +449,13 @@ static void destroy(pj_turn_sock *turn_sock)
         pj_ssl_sock_close(turn_sock->ssl_sock);
 #endif
 
-    for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
-        dataconn_cleanup(&turn_sock->data_conn[i]);
+    ice_tcp_reset_turn(turn_sock);
+    /* The session will no longer deliver transaction completions. */
+    while (turn_sock->pending) {
+        tcp_data_conn_t *conn = turn_sock->pending;
+        turn_sock->pending = conn->pending_next;
+        pj_grp_lock_dec_ref(conn->grp_lock);
     }
-    turn_sock->data_conn_cnt = 0;
 
     pj_grp_lock_dec_ref(turn_sock->grp_lock);
     pj_grp_lock_release(turn_sock->grp_lock);
@@ -750,10 +758,21 @@ PJ_DEF(pj_status_t) pj_turn_sock_connect( pj_turn_sock *turn_sock,
                                          const pj_sockaddr_t *peer_addr,
                                          unsigned addr_len)
 {
+    tcp_data_conn_t *conn;
+    pj_status_t status;
+
     PJ_ASSERT_RETURN(turn_sock && peer_addr && addr_len, PJ_EINVAL);
     PJ_ASSERT_RETURN(turn_sock->sess != NULL, PJ_EINVALIDOP);
 
-    return pj_turn_session_connect(turn_sock->sess, peer_addr, addr_len);
+    pj_grp_lock_acquire(turn_sock->grp_lock);
+    status = dataconn_create(turn_sock, 0, peer_addr, addr_len, &conn);
+    if (status == PJ_SUCCESS) {
+        status = dataconn_request(conn);
+        if (status != PJ_SUCCESS && status != PJ_EPENDING)
+            dataconn_cleanup(conn);
+    }
+    pj_grp_lock_release(turn_sock->grp_lock);
+    return status;
 }
 
 /**
@@ -772,12 +791,9 @@ PJ_DEF(pj_status_t) pj_turn_sock_disconnect( pj_turn_sock *turn_sock,
 
     pj_grp_lock_acquire(turn_sock->grp_lock);
     for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
-        tcp_data_conn_t *conn = &turn_sock->data_conn[i];
-        if (conn->state < DATACONN_STATE_CONN_BINDING)
-            continue;
-        if (pj_sockaddr_cmp(&conn->peer_addr, peer_addr) == 0) {
+        tcp_data_conn_t *conn = turn_sock->data_conn[i];
+        if (conn && pj_sockaddr_cmp(&conn->peer_addr, peer_addr) == 0) {
             dataconn_cleanup(conn);
-            --turn_sock->data_conn_cnt;
             pj_grp_lock_release(turn_sock->grp_lock);
             return PJ_SUCCESS;
         }
@@ -1204,7 +1220,6 @@ static pj_status_t send_pkt(pj_turn_session *sess,
     pj_ssize_t len = pkt_len;
     pj_status_t status = PJ_SUCCESS;
     pj_ioqueue_op_key_t *send_key;
-    pj_activesock_t *data_sock = NULL;
 
     if (sent)
         *sent = 0;
@@ -1228,25 +1243,57 @@ static pj_status_t send_pkt(pj_turn_session *sess,
         if (pj_sockaddr_cmp(&info.server, dst_addr) != 0) {
             unsigned i;
             for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
-                tcp_data_conn_t *conn = &turn_sock->data_conn[i];
-                if (conn->state < DATACONN_STATE_CONN_BINDING)
+                tcp_data_conn_t *conn = turn_sock->data_conn[i];
+                if (!conn)
                     continue;
-                if (pj_sockaddr_cmp(&conn->peer_addr, dst_addr) == 0) {
-                    data_sock = conn->asock;
-                    send_key = send_type == TURN_SEND_APP_DATA ?
-                               &conn->send_key : send_type == TURN_SEND_CONTROL ?
-                               &conn->control_send_key : &conn->int_send_key;
-                    break;
+                if (send_type == TURN_SEND_INTERNAL) {
+                    pj_uint8_t *copy;
+
+                    /* ConnectionBind and its auth retries use this exact
+                     * address. The write may outlive the STUN transaction.
+                     */
+                    if (conn->state != DATACONN_STATE_CONN_BINDING ||
+                        dst_addr != &conn->peer_addr)
+                    {
+                        continue;
+                    }
+                    send_key = PJ_POOL_ALLOC_T(conn->pool, pj_ioqueue_op_key_t);
+                    pj_ioqueue_op_key_init(send_key, sizeof(*send_key));
+                    send_key->user_data = conn;
+                    copy = (pj_uint8_t*)pj_pool_alloc(conn->pool, pkt_len);
+                    pj_memcpy(copy, pkt, pkt_len);
+                    return pj_activesock_send(conn->asock, send_key, copy,
+                                              &len, 0);
                 }
+                if (conn->state != DATACONN_STATE_READY ||
+                    pj_sockaddr_cmp(&conn->peer_addr, dst_addr) != 0)
+                {
+                    continue;
+                }
+                send_key = send_type == TURN_SEND_APP_DATA ?
+                           &conn->send_key : &conn->control_send_key;
+                if (turn_sock->ice_framing) {
+                    status = ice_tcp_send_frame(
+                                &conn->writes, conn->pool, conn->asock,
+                                send_key, pkt, pkt_len, 0,
+                                send_type == TURN_SEND_APP_DATA);
+                } else {
+                    if (send_type == TURN_SEND_APP_DATA && conn->app_pending)
+                        return PJ_EBUSY;
+                    status = pj_activesock_send(conn->asock, send_key, pkt,
+                                                &len, 0);
+                    if (status == PJ_EPENDING && send_key == &conn->send_key)
+                        conn->app_pending = PJ_TRUE;
+                }
+                if (status == PJ_SUCCESS && sent)
+                    *sent = body_len;
+                return status;
             }
-            if (!data_sock)
-                return PJ_ENOTFOUND;
+            return PJ_ENOTFOUND;
         }
     }
 
-    if (data_sock) {
-        status = pj_activesock_send(data_sock, send_key, pkt, &len, 0);
-    } else if (turn_sock->conn_type == PJ_TURN_TP_UDP) {
+    if (turn_sock->conn_type == PJ_TURN_TP_UDP) {
         status = pj_activesock_sendto(turn_sock->active_sock,
                                       send_key, pkt, &len, 0,
                                       dst_addr, dst_addr_len);
@@ -1767,17 +1814,193 @@ void ice_tcp_frame_turn(pj_turn_sock *sock)
     sock->ice_framing = PJ_TRUE;
 }
 
-static void dataconn_cleanup(tcp_data_conn_t *conn)
+static void dataconn_destroy(void *arg)
 {
-    unsigned gen = conn->gen + 1;
+    tcp_data_conn_t *conn = (tcp_data_conn_t*)arg;
+    pj_grp_lock_t *parent = conn->turn_sock->grp_lock;
+
+    pj_pool_release(conn->pool);
+    pj_grp_lock_dec_ref(parent);
+}
+
+static pj_status_t dataconn_create(pj_turn_sock *turn_sock,
+                                   pj_uint32_t id,
+                                   const pj_sockaddr_t *peer_addr,
+                                   unsigned addr_len,
+                                   tcp_data_conn_t **p_conn)
+{
+    tcp_data_conn_t *conn;
+    pj_pool_t *pool;
+    pj_status_t status;
+    unsigned i;
+
+    if (!turn_sock->sess || turn_sock->is_shutting_down)
+        return PJ_ECANCELLED;
+    for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
+        if (!turn_sock->data_conn[i])
+            break;
+    }
+    if (i == PJ_TURN_MAX_TCP_CONN_CNT)
+        return PJ_ETOOMANY;
+
+    pool = pj_pool_create(turn_sock->cfg.pf, "dataconn%p", 1024, 1024, NULL);
+    if (!pool)
+        return PJ_ENOMEM;
+    conn = PJ_POOL_ZALLOC_T(pool, tcp_data_conn_t);
+    conn->pool = pool;
+    conn->turn_sock = turn_sock;
+    conn->slot = i;
+    conn->id = id;
+    conn->state = DATACONN_STATE_CONNECTING;
+    pj_sockaddr_cp(&conn->peer_addr, peer_addr);
+    conn->peer_addr_len = addr_len;
+    pj_ioqueue_op_key_init(&conn->send_key, sizeof(conn->send_key));
+    pj_ioqueue_op_key_init(&conn->control_send_key,
+                           sizeof(conn->control_send_key));
+
+    /* The ioqueue can retain this socket beyond unregister (e.g. IOCP).
+     * Always take the parent lock first, including in ioqueue callbacks.
+     */
+    status = pj_grp_lock_create_w_handler(pool, NULL, conn, &dataconn_destroy,
+                                          &conn->grp_lock);
+    if (status != PJ_SUCCESS) {
+        pj_pool_release(pool);
+        return status;
+    }
+    pj_grp_lock_add_ref(turn_sock->grp_lock);
+    pj_grp_lock_add_ref(conn->grp_lock);
+    status = pj_grp_lock_chain_lock(conn->grp_lock,
+                                    (pj_lock_t*)turn_sock->grp_lock, -1);
+    if (status != PJ_SUCCESS) {
+        pj_grp_lock_dec_ref(conn->grp_lock);
+        return status;
+    }
+    *p_conn = turn_sock->data_conn[i] = conn;
+    return PJ_SUCCESS;
+}
+
+static pj_bool_t dataconn_attached(tcp_data_conn_t *conn)
+{
+    return conn->turn_sock->data_conn[conn->slot] == conn;
+}
+
+static pj_bool_t dataconn_active(tcp_data_conn_t *conn, pj_activesock_t *asock)
+{
+    return dataconn_attached(conn) && conn->asock == asock &&
+           conn->turn_sock->sess && !conn->turn_sock->is_shutting_down;
+}
+
+static void dataconn_close(tcp_data_conn_t *conn)
+{
+    pj_turn_sock *turn_sock = conn->turn_sock;
+    pj_bool_t notify = ice_tcp_cancel_writes(conn->writes, &conn->send_key);
 
     if (conn->asock)
         pj_activesock_close(conn->asock);
+    if (notify || (conn->app_pending && turn_sock->sess &&
+                   !turn_sock->is_shutting_down))
+    {
+        on_data_sent(turn_sock, &conn->send_key, -PJ_ECANCELLED);
+    }
+    pj_grp_lock_dec_ref(conn->grp_lock);
+}
 
-    pj_pool_safe_release(&conn->pool);
+static void dataconn_cleanup(tcp_data_conn_t *conn)
+{
+    if (dataconn_attached(conn)) {
+        conn->turn_sock->data_conn[conn->slot] = NULL;
+        dataconn_close(conn);
+    }
+}
 
-    pj_bzero(conn, sizeof(*conn));
-    conn->gen = gen;
+void ice_tcp_reset_turn(pj_turn_sock *sock)
+{
+    tcp_data_conn_t *old[PJ_TURN_MAX_TCP_CONN_CNT];
+    unsigned i;
+
+    pj_grp_lock_acquire(sock->grp_lock);
+    /* Detach all peers before any cancellation callback can re-enter. */
+    pj_memcpy(old, sock->data_conn, sizeof(old));
+    pj_bzero(sock->data_conn, sizeof(sock->data_conn));
+    for (i=0; i < PJ_ARRAY_SIZE(old); ++i) {
+        if (old[i])
+            dataconn_close(old[i]);
+    }
+    pj_grp_lock_release(sock->grp_lock);
+}
+
+/* The session retains the address for ConnectionBind retries. Its callbacks
+ * identify requests only by peer and connection ID (zero for Connect), so
+ * don't reuse that pair until the previous transaction has completed.
+ */
+static tcp_data_conn_t **dataconn_pending(pj_turn_sock *turn_sock,
+                                         pj_uint32_t id,
+                                         const pj_sockaddr_t *peer_addr)
+{
+    tcp_data_conn_t **p = &turn_sock->pending;
+
+    while (*p && ((*p)->id != id ||
+                  pj_sockaddr_cmp(&(*p)->peer_addr, peer_addr) != 0))
+    {
+        p = &(*p)->pending_next;
+    }
+    return p;
+}
+
+static tcp_data_conn_t *dataconn_complete(pj_turn_sock *turn_sock,
+                                          pj_uint32_t id,
+                                          const pj_sockaddr_t *peer_addr)
+{
+    tcp_data_conn_t **p = dataconn_pending(turn_sock, id, peer_addr);
+    tcp_data_conn_t *conn = *p;
+
+    if (conn) {
+        pj_bool_t attached = dataconn_attached(conn);
+        *p = conn->pending_next;
+        conn->pending_next = NULL;
+        pj_grp_lock_dec_ref(conn->grp_lock);
+        if (!attached || turn_sock->is_shutting_down || !turn_sock->sess)
+            return NULL;
+    }
+    return conn;
+}
+
+static pj_status_t dataconn_request(tcp_data_conn_t *conn)
+{
+    pj_turn_sock *turn_sock = conn->turn_sock;
+    pj_status_t status;
+
+    if (*dataconn_pending(turn_sock, conn->id, &conn->peer_addr))
+        return PJ_EBUSY;
+    pj_grp_lock_add_ref(conn->grp_lock);
+    conn->pending_next = turn_sock->pending;
+    turn_sock->pending = conn;
+    if (conn->id) {
+        status = pj_turn_session_connection_bind(turn_sock->sess, conn->pool,
+                                                 conn->id, &conn->peer_addr,
+                                                 conn->peer_addr_len);
+    } else {
+        status = pj_turn_session_connect(turn_sock->sess, &conn->peer_addr,
+                                         conn->peer_addr_len);
+    }
+    if (status != PJ_SUCCESS && status != PJ_EPENDING)
+        dataconn_complete(turn_sock, conn->id, &conn->peer_addr);
+    return status;
+}
+
+static void dataconn_notify(tcp_data_conn_t *conn, pj_status_t status)
+{
+    pj_turn_sock *turn_sock = conn->turn_sock;
+
+    pj_grp_lock_add_ref(conn->grp_lock);
+    if (status != PJ_SUCCESS)
+        dataconn_cleanup(conn);
+    if (!turn_sock->is_shutting_down && turn_sock->cb.on_connection_status) {
+        turn_sock->cb.on_connection_status(turn_sock, status, conn->id,
+                                            &conn->peer_addr,
+                                            conn->peer_addr_len);
+    }
+    pj_grp_lock_dec_ref(conn->grp_lock);
 }
 
 static pj_bool_t dataconn_on_data_read(pj_activesock_t *asock,
@@ -1789,24 +2012,19 @@ static pj_bool_t dataconn_on_data_read(pj_activesock_t *asock,
     tcp_data_conn_t *conn = (tcp_data_conn_t*)
                             pj_activesock_get_user_data(asock);
     pj_turn_sock *turn_sock = conn->turn_sock;
-    unsigned gen;
+    pj_bool_t alive;
 
-    pj_grp_lock_acquire(turn_sock->grp_lock);
+    pj_grp_lock_acquire(conn->grp_lock);
+    if (!dataconn_active(conn, asock))
+        goto on_return;
 
-    if (size == 0 && status != PJ_SUCCESS) {
-        /* Connection gone, release data connection */
-        if (conn->state == DATACONN_STATE_CONN_BINDING) {
-            // TODO cancel request (and do not cleanup there)
-        } else if (conn->state == DATACONN_STATE_READY) {
+    if (status != PJ_SUCCESS) {
+        if (conn->state == DATACONN_STATE_CONN_BINDING)
+            dataconn_notify(conn, status);
+        else
             dataconn_cleanup(conn);
-            --turn_sock->data_conn_cnt;
-        }
-        pj_grp_lock_release(turn_sock->grp_lock);
-        return PJ_FALSE;
+        goto on_return;
     }
-
-    /* The callbacks below may release this connection */
-    gen = conn->gen;
 
     *remainder = size;
     while (*remainder > 0) {
@@ -1816,7 +2034,7 @@ static pj_bool_t dataconn_on_data_read(pj_activesock_t *asock,
             pj_size_t left = *remainder;
             *remainder = 0;
             while (left && turn_sock->cb.on_rx_data &&
-                   !turn_sock->is_shutting_down && conn->gen == gen)
+                   dataconn_active(conn, asock))
             {
                 pj_uint8_t *frame = input;
                 unsigned len = (unsigned)left;
@@ -1829,7 +2047,6 @@ static pj_bool_t dataconn_on_data_read(pj_activesock_t *asock,
                         PJ_PERROR(2, (turn_sock->obj_name, status,
                                       "TURN ICE-TCP frame"));
                         dataconn_cleanup(conn);
-                        --turn_sock->data_conn_cnt;
                         break;
                     }
                 } else {
@@ -1867,39 +2084,17 @@ static pj_bool_t dataconn_on_data_read(pj_activesock_t *asock,
              * so give up on it instead.
              */
             if (pkt_len > turn_sock->setting.max_pkt_size) {
-                pj_uint32_t conn_id = conn->id;
-                unsigned peer_addr_len = conn->peer_addr_len;
-                pj_sockaddr peer_addr;
-
                 PJ_LOG(4,(turn_sock->pool->obj_name,
                           "Dropping data connection, ConnectionBind response "
                           "declares %u bytes but we can only receive %u",
                           pkt_len, turn_sock->setting.max_pkt_size));
 
-                pj_sockaddr_cp(&peer_addr, &conn->peer_addr);
-                dataconn_cleanup(conn);
-                --turn_sock->data_conn_cnt;
-                pj_grp_lock_release(turn_sock->grp_lock);
-
-                /* Once the connection is gone the pending ConnectionBind can
-                 * only end up as a stray event, so report the failure here to
-                 * avoid leaving the application waiting forever.
-                 */
-                if (turn_sock->cb.on_connection_status) {
-                    (*turn_sock->cb.on_connection_status)(turn_sock,
-                                                          PJ_ETOOBIG,
-                                                          conn_id, &peer_addr,
-                                                          peer_addr_len);
-                }
-                return PJ_FALSE;
+                dataconn_notify(conn, PJ_ETOOBIG);
+                goto on_return;
             }
 
             /* Wait for more data if we don't have a complete packet yet */
             if (pkt_len > *remainder)
-                goto on_return;
-
-            /* Session may already be gone, see on_data_read() */
-            if (!turn_sock->sess || turn_sock->is_destroying)
                 goto on_return;
 
             pj_bzero(&prm, sizeof(prm));
@@ -1908,6 +2103,8 @@ static pj_bool_t dataconn_on_data_read(pj_activesock_t *asock,
             prm.src_addr = &conn->peer_addr;
             prm.src_addr_len = conn->peer_addr_len;
             pj_turn_session_on_rx_pkt2(turn_sock->sess, &prm);
+            if (!dataconn_active(conn, asock))
+                goto on_return;
 
             /* parsed_len may be zero if we have parsing error, so use our
              * previous calculation to exhaust the bad packet.
@@ -1923,18 +2120,15 @@ static pj_bool_t dataconn_on_data_read(pj_activesock_t *asock,
             } else {
                 *remainder = 0;
             }
-        } else
+        } else {
             goto on_return;
-
-        if (conn->gen != gen) {
-            pj_grp_lock_release(turn_sock->grp_lock);
-            return PJ_FALSE;
         }
     }
 
 on_return:
-    pj_grp_lock_release(turn_sock->grp_lock);
-    return PJ_TRUE;
+    alive = dataconn_active(conn, asock);
+    pj_grp_lock_release(conn->grp_lock);
+    return alive;
 }
 
 static pj_bool_t dataconn_on_data_sent(pj_activesock_t *asock,
@@ -1944,10 +2138,20 @@ static pj_bool_t dataconn_on_data_sent(pj_activesock_t *asock,
     tcp_data_conn_t *conn = (tcp_data_conn_t*)
                             pj_activesock_get_user_data(asock);
     pj_turn_sock *turn_sock = conn->turn_sock;
+    pj_bool_t alive;
 
-    if (send_key != &conn->send_key)
-        return PJ_TRUE;
-    return on_data_sent(turn_sock, send_key, sent);
+    pj_grp_lock_acquire(conn->grp_lock);
+    if (dataconn_active(conn, asock) && send_key->user_data != conn) {
+        if (turn_sock->ice_framing)
+            send_key = ice_tcp_sent(asock, send_key, &sent);
+        if (send_key == &conn->send_key) {
+            conn->app_pending = PJ_FALSE;
+            on_data_sent(turn_sock, send_key, sent);
+        }
+    }
+    alive = dataconn_active(conn, asock);
+    pj_grp_lock_release(conn->grp_lock);
+    return alive;
 }
 
 static pj_bool_t dataconn_on_connect_complete(pj_activesock_t *asock,
@@ -1956,50 +2160,32 @@ static pj_bool_t dataconn_on_connect_complete(pj_activesock_t *asock,
     tcp_data_conn_t *conn = (tcp_data_conn_t*)
                             pj_activesock_get_user_data(asock);
     pj_turn_sock *turn_sock = conn->turn_sock;
+    pj_bool_t alive;
 
-    pj_grp_lock_acquire(turn_sock->grp_lock);
-
-    if (!turn_sock->sess || pj_turn_sock_get_user_data(turn_sock) == NULL) {
-        // It's possible for a TURN socket to be destroyed by ice_close_remaining_tcp
-        // after the on_connect_complete event has been put into an ioqueue, but
-        // before the callback is actually called, so we need to check for this.
-        PJ_LOG(4,(turn_sock->obj_name, "Socket is being destroyed, can't be used to establish a data connection"));
-        status = PJ_ECANCELLED;
-    }
-
+    pj_grp_lock_acquire(conn->grp_lock);
+    if (!dataconn_active(conn, asock) || conn->state != DATACONN_STATE_INITSOCK)
+        goto on_return;
     if (status == PJ_SUCCESS) {
-        status = pj_activesock_start_read(asock, turn_sock->pool,
+        status = pj_activesock_start_read(asock, conn->pool,
                                           turn_sock->setting.max_pkt_size, 0);
     }
     if (status == PJ_SUCCESS) {
         conn->state = DATACONN_STATE_CONN_BINDING;
-        status = pj_turn_session_connection_bind(turn_sock->sess,
-                                                 conn->pool,
-                                                 conn->id,
-                                                 &conn->peer_addr,
-                                                 conn->peer_addr_len);
+        status = dataconn_request(conn);
     }
-    if (status != PJ_SUCCESS) {
-        dataconn_cleanup(conn);
-        --turn_sock->data_conn_cnt;
-        pj_grp_lock_release(turn_sock->grp_lock);
-        return PJ_FALSE;
-    }
+    if (status != PJ_SUCCESS && status != PJ_EPENDING)
+        dataconn_notify(conn, status);
 
-    pj_grp_lock_release(turn_sock->grp_lock);
-    return PJ_TRUE;
+on_return:
+    alive = dataconn_active(conn, asock);
+    pj_grp_lock_release(conn->grp_lock);
+    return alive;
 }
 
 
-static void turn_on_connection_attempt(pj_turn_session *sess,
-                                       pj_uint32_t conn_id,
-                                       const pj_sockaddr_t *peer_addr,
-                                       unsigned addr_len)
+static void dataconn_start(tcp_data_conn_t *conn)
 {
-    pj_turn_sock *turn_sock = (pj_turn_sock*)
-                              pj_turn_session_get_user_data(sess);
-    pj_pool_t *pool;
-    tcp_data_conn_t *new_conn;
+    pj_turn_sock *turn_sock = conn->turn_sock;
     pj_turn_session_info info;
     pj_sock_t sock = PJ_INVALID_SOCKET;
     pj_activesock_cfg asock_cfg;
@@ -2008,68 +2194,11 @@ static void turn_on_connection_attempt(pj_turn_session *sess,
     pj_uint16_t max_bind_retry;
     char addrtxt[PJ_INET6_ADDRSTRLEN+8];
     pj_status_t status;
-    unsigned i;
-
-    if (turn_sock == NULL) {
-        /* We've been destroyed */
-        return;
-    }
-
-    PJ_ASSERT_ON_FAIL(turn_sock->conn_type == PJ_TURN_TP_TCP &&
-                      turn_sock->alloc_param.peer_conn_type == PJ_TURN_TP_TCP,
-                      return);
-
-    PJ_LOG(5,(turn_sock->pool->obj_name, "Connection attempt from peer %s",
-              pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3)));
-
-    pj_grp_lock_acquire(turn_sock->grp_lock);
-
-    if (turn_sock->data_conn_cnt == PJ_TURN_MAX_TCP_CONN_CNT) {
-        /* Data connection has reached limit */
-        pj_grp_lock_release(turn_sock->grp_lock);
-        return;
-    }
-
-    /* Check if app wants to accept this connection */
-    status = PJ_SUCCESS;
-    if (turn_sock->cb.on_connection_attempt) {
-        status = (*turn_sock->cb.on_connection_attempt)(turn_sock, conn_id,
-                                                        peer_addr, addr_len);
-    }
-    /* App rejects it */
-    if (status != PJ_SUCCESS) {
-        pj_perror(4, turn_sock->pool->obj_name, status,
-                  "Rejected connection attempt from peer %s",
-                  pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3));
-        pj_grp_lock_release(turn_sock->grp_lock);
-        return;
-    }
-
-    /* Find free data connection slot */
-    for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
-        if (turn_sock->data_conn[i].state == DATACONN_STATE_NULL)
-            break;
-    }
-
-    /* Verify that a free slot is found */
-    pj_assert(i < PJ_TURN_MAX_TCP_CONN_CNT);
-    ++turn_sock->data_conn_cnt;
-
-    /* Init new data connection */
-    new_conn = &turn_sock->data_conn[i];
-    pool = pj_pool_create(turn_sock->cfg.pf, "dataconn", 128, 128, NULL);
-    new_conn->pool = pool;
-    new_conn->id = conn_id;
-    new_conn->turn_sock = turn_sock;
-    pj_sockaddr_cp(&new_conn->peer_addr, peer_addr);
-    new_conn->peer_addr_len = addr_len;
-    pj_ioqueue_op_key_init(&new_conn->send_key, sizeof(new_conn->send_key));
-    pj_ioqueue_op_key_init(&new_conn->control_send_key, sizeof(new_conn->control_send_key));
-    pj_ioqueue_op_key_init(&new_conn->int_send_key, sizeof(new_conn->int_send_key));
-    new_conn->state = DATACONN_STATE_INITSOCK;
 
     /* Init socket */
-    status = pj_sock_socket(turn_sock->af, pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(), 0, &sock);
+    conn->state = DATACONN_STATE_INITSOCK;
+    status = pj_sock_socket(turn_sock->af, pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(),
+                            0, &sock);
     if (status != PJ_SUCCESS)
         goto on_return;
 
@@ -2135,53 +2264,79 @@ static void turn_on_connection_attempt(pj_turn_session *sess,
 
     /* Create active socket */
     pj_activesock_cfg_default(&asock_cfg);
-    asock_cfg.grp_lock = turn_sock->grp_lock;
+    asock_cfg.grp_lock = conn->grp_lock;
+    asock_cfg.concurrency = 0;
 
     pj_bzero(&asock_cb, sizeof(asock_cb));
     asock_cb.on_data_read = &dataconn_on_data_read;
     asock_cb.on_data_sent = &dataconn_on_data_sent;
     asock_cb.on_connect_complete = &dataconn_on_connect_complete;
-    status = pj_activesock_create(pool, sock,
+    status = pj_activesock_create(conn->pool, sock,
                                   pj_SOCK_STREAM(), &asock_cfg,
                                   turn_sock->cfg.ioqueue, &asock_cb,
-                                  new_conn, &new_conn->asock);
+                                  conn, &conn->asock);
     if (status != PJ_SUCCESS)
         goto on_return;
 
     /* Connect to TURN server for data connection */
-    pj_turn_session_get_info(turn_sock->sess, &info);
-    status = pj_activesock_start_connect(new_conn->asock,
-                                         pool,
+    status = pj_turn_session_get_info(turn_sock->sess, &info);
+    if (status != PJ_SUCCESS)
+        goto on_return;
+    status = pj_activesock_start_connect(conn->asock, conn->pool,
                                          &info.server,
                                          pj_sockaddr_get_len(&info.server));
     if (status == PJ_SUCCESS) {
-        dataconn_on_connect_complete(new_conn->asock, PJ_SUCCESS);
-        pj_grp_lock_release(turn_sock->grp_lock);
+        dataconn_on_connect_complete(conn->asock, PJ_SUCCESS);
         return;
     }
 
 on_return:
     if (status == PJ_EPENDING) {
-        PJ_LOG(5,(pool->obj_name,
-                  "Accepting connection from peer %s",
-                  pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3)));
+        PJ_LOG(5,(conn->pool->obj_name, "Connecting to peer %s",
+                  pj_sockaddr_print(&conn->peer_addr, addrtxt,
+                                    sizeof(addrtxt), 3)));
     } else {
-        /* not PJ_SUCCESS */
-        pj_perror(4, pool->obj_name, status,
-                  "Failed in accepting connection from peer %s",
-                  pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3));
-
-        if (!new_conn->asock && sock != PJ_INVALID_SOCKET)
+        pj_perror(4, conn->pool->obj_name, status,
+                  "Failed to connect to peer %s",
+                  pj_sockaddr_print(&conn->peer_addr, addrtxt,
+                                    sizeof(addrtxt), 3));
+        if (!conn->asock && sock != PJ_INVALID_SOCKET)
             pj_sock_close(sock);
+        dataconn_notify(conn, status);
+    }
+}
 
-        dataconn_cleanup(new_conn);
-        --turn_sock->data_conn_cnt;
+static void turn_on_connection_attempt(pj_turn_session *sess,
+                                       pj_uint32_t conn_id,
+                                       const pj_sockaddr_t *peer_addr,
+                                       unsigned addr_len)
+{
+    pj_turn_sock *turn_sock = (pj_turn_sock*)
+                              pj_turn_session_get_user_data(sess);
+    tcp_data_conn_t *conn;
+    pj_status_t status;
 
-        /* Notify app for failure */
-        if (turn_sock->cb.on_connection_status) {
-            (*turn_sock->cb.on_connection_status)(turn_sock, status, conn_id,
-                                                  peer_addr, addr_len);
+    if (!turn_sock || !conn_id)
+        return;
+    PJ_ASSERT_ON_FAIL(turn_sock->conn_type == PJ_TURN_TP_TCP &&
+                      turn_sock->alloc_param.peer_conn_type == PJ_TURN_TP_TCP,
+                      return);
+
+    pj_grp_lock_acquire(turn_sock->grp_lock);
+    status = dataconn_create(turn_sock, conn_id, peer_addr, addr_len, &conn);
+    if (status == PJ_SUCCESS) {
+        pj_grp_lock_add_ref(conn->grp_lock);
+        if (turn_sock->cb.on_connection_attempt) {
+            status = turn_sock->cb.on_connection_attempt(turn_sock, conn_id,
+                                                          peer_addr, addr_len);
         }
+        if (dataconn_attached(conn)) {
+            if (status == PJ_SUCCESS && !turn_sock->is_shutting_down)
+                dataconn_start(conn);
+            else
+                dataconn_cleanup(conn);
+        }
+        pj_grp_lock_dec_ref(conn->grp_lock);
     }
     pj_grp_lock_release(turn_sock->grp_lock);
 }
@@ -2194,42 +2349,20 @@ static void turn_on_connection_bind_status(pj_turn_session *sess,
 {
     pj_turn_sock *turn_sock = (pj_turn_sock*)
                               pj_turn_session_get_user_data(sess);
-    tcp_data_conn_t *conn = NULL;
-    unsigned i;
+    tcp_data_conn_t *conn;
 
-    if (!turn_sock)
+    PJ_UNUSED_ARG(addr_len);
+    if (!turn_sock || !conn_id)
         return;
     pj_grp_lock_acquire(turn_sock->grp_lock);
 
-    for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
-        tcp_data_conn_t *c = &turn_sock->data_conn[i];
-        if (c->id == conn_id &&
-            pj_sockaddr_cmp(peer_addr, &c->peer_addr) == 0)
-        {
-            conn = c;
-            break;
-        }
+    conn = dataconn_complete(turn_sock, conn_id, peer_addr);
+    if (conn && conn->state == DATACONN_STATE_CONN_BINDING) {
+        if (status == PJ_SUCCESS)
+            conn->state = DATACONN_STATE_READY;
+        dataconn_notify(conn, status);
     }
-    if (!conn) {
-        PJ_LOG(5,(turn_sock->pool->obj_name,
-                  "Warning: stray connection bind event"));
-        pj_grp_lock_release(turn_sock->grp_lock);
-        return;
-    }
-
-    if (status == PJ_SUCCESS) {
-        conn->state = DATACONN_STATE_READY;
-    } else {
-        dataconn_cleanup(conn);
-        --turn_sock->data_conn_cnt;
-    }
-
     pj_grp_lock_release(turn_sock->grp_lock);
-
-    if (turn_sock->cb.on_connection_status) {
-        (*turn_sock->cb.on_connection_status)(turn_sock, status, conn_id,
-                                              peer_addr, addr_len);
-    }
 }
 
 static void turn_on_connect_complete(pj_turn_session *sess,
@@ -2240,202 +2373,43 @@ static void turn_on_connect_complete(pj_turn_session *sess,
 {
     pj_turn_sock *turn_sock = (pj_turn_sock*)
                               pj_turn_session_get_user_data(sess);
-    pj_pool_t *pool;
-    tcp_data_conn_t *new_conn;
-    pj_turn_session_info info;
-    pj_sock_t sock = PJ_INVALID_SOCKET;
-    pj_activesock_cfg asock_cfg;
-    pj_activesock_cb asock_cb;
-    pj_sockaddr bound_addr, *cfg_bind_addr;
-    pj_uint16_t max_bind_retry;
-    char addrtxt[PJ_INET6_ADDRSTRLEN+8];
-    unsigned i;
+    tcp_data_conn_t *conn;
 
-    if (turn_sock == NULL) {
-        /* We've been destroyed */
+    PJ_UNUSED_ARG(addr_len);
+    if (!turn_sock)
         return;
-    }
-
-    PJ_ASSERT_ON_FAIL(turn_sock->conn_type == PJ_TURN_TP_TCP &&
-                      turn_sock->alloc_param.peer_conn_type == PJ_TURN_TP_TCP,
-                      return);
-    PJ_LOG(5,(turn_sock->pool->obj_name, "Trying to connect to peer %s",
-              pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3)));
-
     pj_grp_lock_acquire(turn_sock->grp_lock);
-
-    if (turn_sock->data_conn_cnt == PJ_TURN_MAX_TCP_CONN_CNT) {
-        /* Data connection has reached limit */
-
-        status = PJ_ETOOMANY;
-        pj_perror(4, turn_sock->pool->obj_name, status,
-                  "Failed in connect to peer %s",
-                  pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3));
-
-        /* Notify app for failure */
-        if (turn_sock->cb.on_connection_status) {
-            (*turn_sock->cb.on_connection_status)(turn_sock, status, conn_id,
-                                                  peer_addr, addr_len);
-        }
-
-        pj_grp_lock_release(turn_sock->grp_lock);
-        return;
-    }
-
-    /* Find free data connection slot */
-    for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
-        if (turn_sock->data_conn[i].state == DATACONN_STATE_NULL)
-            break;
-    }
-
-    /* Verify that a free slot is found */
-    pj_assert(i < PJ_TURN_MAX_TCP_CONN_CNT);
-    ++turn_sock->data_conn_cnt;
-
-    /* Init new data connection */
-    new_conn = &turn_sock->data_conn[i];
-    pool = pj_pool_create(turn_sock->cfg.pf, "dataconn", 128, 128, NULL);
-    new_conn->pool = pool;
-    new_conn->id = conn_id;
-    new_conn->turn_sock = turn_sock;
-    pj_sockaddr_cp(&new_conn->peer_addr, peer_addr);
-    new_conn->peer_addr_len = addr_len;
-    pj_ioqueue_op_key_init(&new_conn->send_key, sizeof(new_conn->send_key));
-    pj_ioqueue_op_key_init(&new_conn->control_send_key, sizeof(new_conn->control_send_key));
-    pj_ioqueue_op_key_init(&new_conn->int_send_key, sizeof(new_conn->int_send_key));
-    new_conn->state = DATACONN_STATE_INITSOCK;
-
-    /* Init socket */
-    status = pj_sock_socket(turn_sock->af, pj_SOCK_STREAM() | pj_SOCK_CLOEXEC(), 0, &sock);
-    if (status != PJ_SUCCESS)
-        goto on_return;
-
-    /* Bind socket */
-    cfg_bind_addr = &turn_sock->setting.bound_addr;
-    max_bind_retry = MAX_BIND_RETRY;
-    if (turn_sock->setting.port_range &&
-        turn_sock->setting.port_range < max_bind_retry)
-    {
-        max_bind_retry = turn_sock->setting.port_range;
-    }
-    pj_sockaddr_init(turn_sock->af, &bound_addr, NULL, 0);
-    if (cfg_bind_addr->addr.sa_family == pj_AF_INET() ||
-        cfg_bind_addr->addr.sa_family == pj_AF_INET6())
-    {
-        pj_sockaddr_cp(&bound_addr, cfg_bind_addr);
-    }
-    status = pj_sock_bind_random(sock, &bound_addr,
-                                 turn_sock->setting.port_range,
-                                 max_bind_retry);
-    if (status != PJ_SUCCESS)
-        goto on_return;
-
-    /* Apply socket buffer size */
-    if (turn_sock->setting.so_rcvbuf_size > 0) {
-        unsigned sobuf_size = turn_sock->setting.so_rcvbuf_size;
-        status = pj_sock_setsockopt_sobuf(sock, pj_SO_RCVBUF(), PJ_TRUE,
-                                          &sobuf_size);
-        if (status != PJ_SUCCESS) {
-            pj_perror(3, turn_sock->obj_name, status,
-                      "Failed setting SO_RCVBUF");
+    conn = dataconn_complete(turn_sock, 0, peer_addr);
+    if (conn && conn->state == DATACONN_STATE_CONNECTING) {
+        if (status == PJ_SUCCESS && conn_id) {
+            conn->id = conn_id;
+            dataconn_start(conn);
         } else {
-            if (sobuf_size < turn_sock->setting.so_rcvbuf_size) {
-                PJ_LOG(4, (turn_sock->obj_name,
-                           "Warning! Cannot set SO_RCVBUF as configured,"
-                           " now=%d, configured=%d", sobuf_size,
-                           turn_sock->setting.so_rcvbuf_size));
-            } else {
-                PJ_LOG(5, (turn_sock->obj_name, "SO_RCVBUF set to %d",
-                           sobuf_size));
-            }
-        }
-    }
-    if (turn_sock->setting.so_sndbuf_size > 0) {
-        unsigned sobuf_size = turn_sock->setting.so_sndbuf_size;
-        status = pj_sock_setsockopt_sobuf(sock, pj_SO_SNDBUF(), PJ_TRUE,
-                                          &sobuf_size);
-        if (status != PJ_SUCCESS) {
-            pj_perror(3, turn_sock->obj_name, status,
-                      "Failed setting SO_SNDBUF");
-        } else {
-            if (sobuf_size < turn_sock->setting.so_sndbuf_size) {
-                PJ_LOG(4, (turn_sock->obj_name,
-                           "Warning! Cannot set SO_SNDBUF as configured,"
-                           " now=%d, configured=%d", sobuf_size,
-                           turn_sock->setting.so_sndbuf_size));
-            } else {
-                PJ_LOG(5, (turn_sock->obj_name, "SO_SNDBUF set to %d",
-                           sobuf_size));
-            }
-        }
-    }
-
-    /* Create active socket */
-    pj_activesock_cfg_default(&asock_cfg);
-    asock_cfg.grp_lock = turn_sock->grp_lock;
-
-    pj_bzero(&asock_cb, sizeof(asock_cb));
-    asock_cb.on_data_read = &dataconn_on_data_read;
-    asock_cb.on_data_sent = &dataconn_on_data_sent;
-    asock_cb.on_connect_complete = &dataconn_on_connect_complete;
-    status = pj_activesock_create(pool, sock,
-                                  pj_SOCK_STREAM(), &asock_cfg,
-                                  turn_sock->cfg.ioqueue, &asock_cb,
-                                  new_conn, &new_conn->asock);
-    if (status != PJ_SUCCESS)
-        goto on_return;
-
-    /* Connect to TURN server for data connection */
-    pj_turn_session_get_info(turn_sock->sess, &info);
-    status = pj_activesock_start_connect(new_conn->asock,
-                                         pool,
-                                         &info.server,
-                                         pj_sockaddr_get_len(&info.server));
-    if (status == PJ_SUCCESS) {
-        dataconn_on_connect_complete(new_conn->asock, PJ_SUCCESS);
-        pj_grp_lock_release(turn_sock->grp_lock);
-        return;
-    }
-
-on_return:
-    if (status == PJ_EPENDING) {
-        PJ_LOG(5,(pool->obj_name,
-                  "Connecting to peer %s",
-                  pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3)));
-    } else {
-        /* not PJ_SUCCESS */
-        pj_perror(4, pool->obj_name, status,
-                  "Failed in connect to peer %s",
-                  pj_sockaddr_print(peer_addr, addrtxt, sizeof(addrtxt), 3));
-
-        if (!new_conn->asock && sock != PJ_INVALID_SOCKET)
-            pj_sock_close(sock);
-
-        dataconn_cleanup(new_conn);
-        --turn_sock->data_conn_cnt;
-
-        /* Notify app for failure */
-        if (turn_sock->cb.on_connection_status) {
-            (*turn_sock->cb.on_connection_status)(turn_sock, status, conn_id,
-                                                  peer_addr, addr_len);
+            dataconn_notify(conn, status != PJ_SUCCESS ? status :
+                            PJNATH_EINSTUNMSG);
         }
     }
     pj_grp_lock_release(turn_sock->grp_lock);
 }
 
-pj_bool_t pj_turn_sock_has_dataconn(pj_turn_sock *turn_sock,
-				    const pj_sockaddr_t *peer)
+PJ_DEF(pj_bool_t) pj_turn_sock_has_dataconn(pj_turn_sock *turn_sock,
+                                            const pj_sockaddr_t *peer)
 {
-    if (!turn_sock) return PJ_FALSE;
+    pj_bool_t found = PJ_FALSE;
+    unsigned i;
 
-    for (int i = 0; i < turn_sock->data_conn_cnt; ++i) {
-	tcp_data_conn_t* dataconn = &turn_sock->data_conn[i];
-	if (dataconn) {
-	    pj_sockaddr_t* conn_peer = &dataconn->peer_addr;
-	    if (pj_sockaddr_cmp(conn_peer, peer) == 0)
-		return PJ_TRUE;
-	}
+    if (!turn_sock || !peer)
+        return PJ_FALSE;
+    pj_grp_lock_acquire(turn_sock->grp_lock);
+    for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
+        tcp_data_conn_t *conn = turn_sock->data_conn[i];
+        if (conn && conn->state != DATACONN_STATE_CONNECTING &&
+            pj_sockaddr_cmp(&conn->peer_addr, peer) == 0)
+        {
+            found = PJ_TRUE;
+            break;
+        }
     }
-
-    return PJ_FALSE;
+    pj_grp_lock_release(turn_sock->grp_lock);
+    return found;
 }
