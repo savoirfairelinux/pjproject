@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "464ef86b_af850ec9",
+        "filename": "pjnath/src/pjnath/ice_strans.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2968,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:35:59Z",
+      "side": 1,
+      "message": "[warning] Line 2968: 🟡 For a server-reflexive candidate, `rel_addr` should identify its base address, but this resets the related port to 9 while `base_addr` retains the listener port. Peers that use `raddr/rport` to relate this candidate to its base will receive an inconsistent candidate. Keep `rel_addr` equal to `base_addr`; reserve port 9 for the active candidate address in `mapped_addr`/`cand-\u003eaddr`.",
+      "revId": "0eeb3ea12716648c372c673f488af791429d1583",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
