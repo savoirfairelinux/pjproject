@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "fa9c5a5a_f72ffe24",
+        "filename": "aconfigure.ac",
+        "patchSetId": 1
+      },
+      "lineNbr": 707,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:25:44Z",
+      "side": 1,
+      "message": "[error] Line 707: 🔴 Existing Android static archives retain `guid_simple.o` when this switches to `guid_android.o`: `build/rules.mak` updates archives with `ar r` without removing old members. Incremental builds can therefore still link the old 32-character, non-UUID generator. Recreate the archive when its object list changes (and regenerate `aconfigure`).",
+      "revId": "8d963ea60c6b8419104ca61ca39903e4356e6499",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "8c97ed7d_a23e0725",
+        "filename": "pjlib/include/pj/config_site.h",
+        "patchSetId": 1
+      },
+      "lineNbr": 40,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:25:44Z",
+      "side": 1,
+      "message": "[warning] Line 40: 🟡 Disabling Oboe and JNI leaves this profile without an Android audio backend by default: OpenSL is off in both build systems. Calls using the normal sound device then have no capture or playback device. Enable the JVM-free OpenSL backend for this profile, or make the headless configuration an explicit opt-in.",
+      "revId": "8d963ea60c6b8419104ca61ca39903e4356e6499",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
