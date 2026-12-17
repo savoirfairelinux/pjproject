@@ -17,6 +17,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 #include <pjmedia/sdp.h>
+#include <pjmedia/transport_ice.h>
 #include "test.h"
 
 #define THIS_FILE   "sdp_attr_test.c"
@@ -223,6 +224,124 @@ static int leading_newline_test(pj_pool_t *pool)
 }
 
 
+static int ice_candidate_test(pj_pool_t *pool)
+{
+    static const char *invalid[] = {
+        "a 1 TCP 42 127.0.0.1 9 typ host",
+        "a 1 TCP 42 127.0.0.1 9 typ host tcptype",
+        "a 1 TCP 42 127.0.0.1 9 typ host tcptype other",
+        "a 1 TCP 42 127.0.0.1 9 typ host tcptype active tcptype passive",
+        "a 1 UDP 42 127.0.0.1 9 typ host tcptype active"
+    };
+    pj_str_t input = pj_str("a 1 tcp 42 192.0.2.1 4000 typ srflx "
+                            "raddr 10.1.2.3 rport 5000 tcptype so generation 0");
+    pj_str_t mid = pj_str("audio");
+    pj_ice_sess_cand c[2], decoded[2];
+    pjmedia_sdp_session *sdp = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_session);
+    unsigned i, count = PJ_ARRAY_SIZE(decoded);
+
+    PJ_TEST_SUCCESS(pjmedia_ice_parse_cand(pool, &input, &c[0]), NULL,
+                    return -400);
+    c[1] = c[0];
+    c[1].transport = PJ_CAND_UDP;
+    PJ_TEST_SUCCESS(pjmedia_ice_trickle_encode_sdp(pool, sdp, &mid, NULL,
+                    NULL, 2, c, PJ_FALSE), NULL, return -401);
+    PJ_TEST_SUCCESS(pjmedia_ice_trickle_decode_sdp(sdp, 0, NULL, NULL, NULL,
+                    &count, decoded, NULL), NULL, return -402);
+    PJ_TEST_EQ(count, 2, NULL, return -403);
+    PJ_TEST_EQ(decoded[0].transport, PJ_CAND_TCP_SO, NULL, return -404);
+    PJ_TEST_EQ(pj_sockaddr_get_port(&decoded[0].rel_addr), 5000, NULL,
+               return -405);
+    PJ_TEST_EQ(decoded[1].transport, PJ_CAND_UDP, NULL, return -406);
+
+    for (i=0; i<PJ_ARRAY_SIZE(invalid); ++i) {
+        pj_cstr(&input, invalid[i]);
+        PJ_TEST_EQ(pjmedia_ice_parse_cand(NULL, &input, c),
+                   PJNATH_EICEINCANDSDP, invalid[i], return -407);
+    }
+    return 0;
+}
+
+
+#if PJ_HAS_TCP
+static int ice_tcp_sdp_test(pj_pool_t *pool)
+{
+    pjmedia_endpt *endpt;
+    pjmedia_transport *tp[2] = {NULL, NULL};
+    pj_ice_strans_cfg *cfg = PJ_POOL_ALLOC_T(pool, pj_ice_strans_cfg);
+    pj_timer_heap_t *timer = NULL;
+    pj_str_t loop = pj_str("127.0.0.1");
+    pjmedia_sdp_session *offer = NULL;
+    unsigned i;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_endpt_create2(mem, NULL, 0, &endpt), NULL,
+                    return -410);
+    PJ_TEST_SUCCESS(pj_timer_heap_create(pool, 16, &timer), NULL,
+                    {rc = -411; goto done;});
+    pj_ice_strans_cfg_default(cfg);
+    pj_stun_config_init(&cfg->stun_cfg, mem, 0,
+                        pjmedia_endpt_get_ioqueue(endpt), timer);
+    cfg->stun.conn_type = PJ_STUN_TP_TCP;
+    cfg->stun.loop_addr = PJ_TRUE;
+    PJ_TEST_SUCCESS(pj_sockaddr_init(pj_AF_INET(), &cfg->stun.cfg.bound_addr,
+                                     &loop, 0), NULL, {rc = -412; goto done;});
+
+    for (i=0; i<2; ++i) {
+        pjmedia_sdp_session *sdp;
+        pjmedia_sdp_media *m;
+        pjmedia_sdp_attr *a;
+        pjmedia_transport_info info;
+        pj_ice_sess_cand c[2];
+        unsigned count = PJ_ARRAY_SIZE(c);
+        char text[] = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\n"
+                      "c=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
+
+        PJ_TEST_SUCCESS(pjmedia_ice_create(endpt, "tcp", 1, cfg, NULL,
+                        &tp[i]), NULL, {rc = -413; goto done;});
+        PJ_TEST_SUCCESS(pjmedia_transport_media_create(tp[i], pool, 0,
+                        offer, 0), NULL, {rc = -414; goto done;});
+        pjmedia_transport_info_init(&info);
+        PJ_TEST_SUCCESS(pjmedia_transport_get_info(tp[i], &info), NULL,
+                        {rc = -415; goto done;});
+        PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, text, sizeof(text)-1, &sdp),
+                        NULL, {rc = -416; goto done;});
+        m = sdp->media[0];
+        m->desc.port = pj_sockaddr_get_port(&info.sock_info.rtp_addr_name);
+        PJ_TEST_SUCCESS(pjmedia_transport_encode_sdp(tp[i], pool, sdp, offer,
+                        0), NULL, {rc = -417; goto done;});
+        a = pjmedia_sdp_media_find_attr2(m, "setup", NULL);
+        PJ_TEST_TRUE(a && !pj_strcmp2(&a->value, i ? "active" : "passive"),
+                     NULL, {rc = -418; goto done;});
+        a = pjmedia_sdp_media_find_attr2(m, "connection", NULL);
+        PJ_TEST_TRUE(a && !pj_strcmp2(&a->value, "new"), NULL,
+                     {rc = -419; goto done;});
+        PJ_TEST_SUCCESS(pjmedia_ice_trickle_decode_sdp(sdp, 0, NULL, NULL,
+                        NULL, &count, c, NULL), NULL, {rc = -420; goto done;});
+        PJ_TEST_EQ(count, 2, NULL, {rc = -421; goto done;});
+        PJ_TEST_EQ(c[0].transport, PJ_CAND_TCP_PASSIVE, NULL,
+                   {rc = -422; goto done;});
+        PJ_TEST_EQ(c[1].transport, PJ_CAND_TCP_ACTIVE, NULL,
+                   {rc = -423; goto done;});
+        PJ_TEST_EQ(pj_sockaddr_get_port(&c[1].addr), 9, NULL,
+                   {rc = -424; goto done;});
+        PJ_TEST_EQ(m->desc.port, pj_sockaddr_get_port(&c[i].addr), NULL,
+                   {rc = -425; goto done;});
+        offer = sdp;
+    }
+done:
+    for (i=0; i<2; ++i) {
+        if (tp[i])
+            pjmedia_transport_close(tp[i]);
+    }
+    if (timer)
+        pj_timer_heap_destroy(timer);
+    pjmedia_endpt_destroy2(endpt);
+    return rc;
+}
+#endif
+
+
 int sdp_attr_test(void)
 {
     pj_pool_t *pool;
@@ -250,6 +369,12 @@ int sdp_attr_test(void)
         rc = leading_newline_test(pool);
     }
 
+    if (rc == 0)
+        rc = ice_candidate_test(pool);
+#if PJ_HAS_TCP
+    if (rc == 0)
+        rc = ice_tcp_sdp_test(pool);
+#endif
     pj_pool_release(pool);
     return rc;
 }

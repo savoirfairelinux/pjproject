@@ -108,7 +108,7 @@ int test_main(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, sdp_neg_test, 0);
 #endif
 #if HAS_SDP_ATTR_TEST
-    UT_ADD_TEST(&test_app.ut_app, sdp_attr_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, sdp_attr_test, PJ_TEST_EXCLUSIVE);
 #endif
     //DO_TEST(sdp_test (&caching_pool.factory));
     //DO_TEST(rtp_test(&caching_pool.factory));

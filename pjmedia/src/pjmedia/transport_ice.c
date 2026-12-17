@@ -223,8 +223,7 @@ enum {
 
 /* Forward declaration of internal functions */
 
-static int print_sdp_cand_attr(char *buffer, int max_len,
-                               const pj_ice_sess_cand *cand);
+#define CAND_ATTR_LEN 256
 static void get_ice_attr(const pjmedia_sdp_session *rem_sdp,
                          const pjmedia_sdp_media *rem_m,
                          const pjmedia_sdp_attr **p_ice_ufrag,
@@ -657,22 +656,20 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_encode_sdp(
 
     /* Add candidates */
     for (i=0; i<cand_cnt; ++i) {
-        enum {
-            ATTR_BUF_LEN = 160, /* Max len of a=candidate attr */
-            RATTR_BUF_LEN= 160  /* Max len of a=remote-candidates attr */
-        };
-        char attr_buf[ATTR_BUF_LEN];
+        char attr_buf[CAND_ATTR_LEN];
         pj_str_t value;
+        pj_status_t status;
 
-        value.slen = print_sdp_cand_attr(attr_buf, ATTR_BUF_LEN, &cand[i]);
-        if (value.slen < 0) {
-            pj_assert(!"Not enough attr_buf to print candidate");
-            return PJ_EBUG;
-        }
+        value.slen = pjmedia_ice_print_cand(attr_buf, sizeof(attr_buf),
+                                             &cand[i]);
+        if (value.slen < 0)
+            return PJNATH_EICEINCANDSDP;
 
         value.ptr = attr_buf;
         a = pjmedia_sdp_attr_create(sdp_pool, STR_CANDIDATE.ptr, &value);
-        pjmedia_sdp_attr_add(&m->attr_count, m->attr, a);
+        status = pjmedia_sdp_media_add_attr(m, a);
+        if (status != PJ_SUCCESS)
+            return status;
     }
 
     /* Add "a=end-of-candidates" */
@@ -813,20 +810,32 @@ static void set_no_ice(struct transport_ice *tp_ice, const char *reason,
 
 
 /* Create SDP candidate attribute */
-static int print_sdp_cand_attr(char *buffer, int max_len,
-                               const pj_ice_sess_cand *cand)
+PJ_DEF(int) pjmedia_ice_print_cand(char *buffer, int max_len,
+                                  const pj_ice_sess_cand *cand)
 {
     char ipaddr[PJ_INET6_ADDRSTRLEN+2];
+    const char *tcp_type = NULL;
     int len, len2;
 
+    PJ_ASSERT_RETURN(buffer && max_len > 0 && cand, -1);
+    switch (cand->transport) {
+    case PJ_CAND_UDP:         break;
+    case PJ_CAND_TCP_ACTIVE:  tcp_type = "active"; break;
+    case PJ_CAND_TCP_PASSIVE: tcp_type = "passive"; break;
+    case PJ_CAND_TCP_SO:      tcp_type = "so"; break;
+    default:                  return -1;
+    }
+
     len = pj_ansi_snprintf( buffer, max_len,
-                            "%.*s %u UDP %u %s %u typ ",
+                            "%.*s %u %s %u %s %u typ ",
                             (int)cand->foundation.slen,
                             cand->foundation.ptr,
                             (unsigned)cand->comp_id,
+                            tcp_type ? "TCP" : "UDP",
                             cand->prio,
                             pj_sockaddr_print(&cand->addr, ipaddr, 
                                               sizeof(ipaddr), 0),
+                            cand->transport == PJ_CAND_TCP_ACTIVE ? 9u :
                             (unsigned)pj_sockaddr_get_port(&cand->addr));
     if (len < 1 || len >= max_len)
         return -1;
@@ -838,6 +847,11 @@ static int print_sdp_cand_attr(char *buffer, int max_len,
     case PJ_ICE_CAND_TYPE_SRFLX:
     case PJ_ICE_CAND_TYPE_RELAYED:
     case PJ_ICE_CAND_TYPE_PRFLX:
+        if (!cand->rel_addr.addr.sa_family) {
+            len2 = pj_ansi_snprintf(buffer+len, max_len-len, "%s",
+                                    pj_ice_get_cand_type_name(cand->type));
+            break;
+        }
         len2 = pj_ansi_snprintf(buffer+len, max_len-len,
                                 "%s raddr %s rport %d",
                                 pj_ice_get_cand_type_name(cand->type),
@@ -846,14 +860,20 @@ static int print_sdp_cand_attr(char *buffer, int max_len,
                                 (int)pj_sockaddr_get_port(&cand->rel_addr));
         break;
     default:
-        pj_assert(!"Invalid candidate type");
-        len2 = -1;
-        break;
+        return -1;
     }
     if (len2 < 1 || len2 >= max_len-len)
         return -1;
 
-    return len+len2;
+    len += len2;
+    if (tcp_type) {
+        len2 = pj_ansi_snprintf(buffer+len, max_len-len, " tcptype %s",
+                                tcp_type);
+        if (len2 < 1 || len2 >= max_len-len)
+            return -1;
+        len += len2;
+    }
+    return len;
 }
 
 
@@ -913,7 +933,7 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
                                          pj_bool_t trickle)
 {
     enum { 
-        ATTR_BUF_LEN = 160,     /* Max len of a=candidate attr */
+        ATTR_BUF_LEN = CAND_ATTR_LEN,
         RATTR_BUF_LEN= 160      /* Max len of a=remote-candidates attr */
     };
     pjmedia_sdp_media *m = sdp_local->media[media_index];
@@ -1021,16 +1041,16 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
 
             /* Print and add local candidate in the pair */
             value.ptr = attr_buf;
-            value.slen = print_sdp_cand_attr(attr_buf, ATTR_BUF_LEN, 
-                                             check->lcand);
-            if (value.slen < 0) {
-                pj_assert(!"Not enough attr_buf to print candidate");
-                return PJ_EBUG;
-            }
+            value.slen = pjmedia_ice_print_cand(attr_buf, ATTR_BUF_LEN,
+                                                 check->lcand);
+            if (value.slen < 0)
+                return PJNATH_EICEINCANDSDP;
 
             attr = pjmedia_sdp_attr_create(sdp_pool, STR_CANDIDATE.ptr,
                                            &value);
-            pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
+            status = pjmedia_sdp_media_add_attr(m, attr);
+            if (status != PJ_SUCCESS)
+                return status;
 
             /* Append to a=remote-candidates attribute */
             if (pj_ice_strans_get_role(tp_ice->ice_st) == 
@@ -1127,18 +1147,18 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
             for (i=0; i<cand_cnt; ++i) {
                 pj_str_t value;
 
-                value.slen = print_sdp_cand_attr(attr_buf, ATTR_BUF_LEN, 
-                                                 &cand[i]);
-                if (value.slen < 0) {
-                    pj_assert(!"Not enough attr_buf to print candidate");
-                    return PJ_EBUG;
-                }
+                value.slen = pjmedia_ice_print_cand(attr_buf, ATTR_BUF_LEN,
+                                                     &cand[i]);
+                if (value.slen < 0)
+                    return PJNATH_EICEINCANDSDP;
 
                 value.ptr = attr_buf;
                 attr = pjmedia_sdp_attr_create(sdp_pool, 
                                                STR_CANDIDATE.ptr,
                                                &value);
-                pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
+                status = pjmedia_sdp_media_add_attr(m, attr);
+                if (status != PJ_SUCCESS)
+                    return status;
             }
         }
     } else {
@@ -1208,6 +1228,8 @@ static pj_status_t parse_cand(const char *obj_name,
                               pj_ice_sess_cand *cand)
 {
     pj_str_t token, delim, host;
+    pj_bool_t tcp;
+    unsigned long num;
     int af;
     pj_ssize_t found_idx;
     pj_status_t status = PJNATH_EICEINCANDSDP;
@@ -1235,7 +1257,9 @@ static pj_status_t parse_cand(const char *obj_name,
         TRACE__((obj_name, "Expecting ICE component ID in candidate"));
         goto on_return;
     }
-    cand->comp_id = (pj_uint8_t)pj_strtoul(&token);
+    if (pj_strtoul3(&token, &num, 10) || !num || num > 255)
+        goto on_return;
+    cand->comp_id = (pj_uint8_t)num;
 
     /* Transport */
     found_idx = pj_strtok(orig_input, &delim, &token, found_idx + token.slen);
@@ -1243,11 +1267,9 @@ static pj_status_t parse_cand(const char *obj_name,
         TRACE__((obj_name, "Expecting ICE transport in candidate"));
         goto on_return;
     }
-    if (pj_stricmp2(&token, "UDP") != 0) {
-        TRACE__((obj_name, 
-                 "Expecting ICE UDP transport only in candidate"));
+    tcp = pj_stricmp2(&token, "TCP") == 0;
+    if (!tcp && pj_stricmp2(&token, "UDP") != 0)
         goto on_return;
-    }
 
     /* Priority */
     found_idx = pj_strtok(orig_input, &delim, &token, found_idx + token.slen);
@@ -1255,7 +1277,9 @@ static pj_status_t parse_cand(const char *obj_name,
         TRACE__((obj_name, "Expecting ICE priority in candidate"));
         goto on_return;
     }
-    cand->prio = (pj_uint32_t)pj_strtoul(&token);
+    if (pj_strtoul3(&token, &num, 10) || num > 0xFFFFFFFFUL)
+        goto on_return;
+    cand->prio = (pj_uint32_t)num;
 
     /* Host */
     found_idx = pj_strtok(orig_input, &delim, &host, found_idx + token.slen);
@@ -1280,7 +1304,9 @@ static pj_status_t parse_cand(const char *obj_name,
         TRACE__((obj_name, "Expecting ICE port number in candidate"));
         goto on_return;
     }
-    pj_sockaddr_set_port(&cand->addr, (pj_uint16_t)pj_strtoul(&token));
+    if (pj_strtoul3(&token, &num, 10) || num > 65535)
+        goto on_return;
+    pj_sockaddr_set_port(&cand->addr, (pj_uint16_t)num);
 
     /* typ */
     found_idx = pj_strtok(orig_input, &delim, &token, found_idx + token.slen);
@@ -1318,6 +1344,41 @@ static pj_status_t parse_cand(const char *obj_name,
         goto on_return;
     }
 
+    cand->transport = PJ_CAND_UDP;
+    while (found_idx + token.slen < orig_input->slen) {
+        pj_str_t key;
+
+        found_idx = pj_strtok(orig_input, &delim, &key, found_idx+token.slen);
+        if (found_idx == orig_input->slen)
+            break;
+        found_idx = pj_strtok(orig_input, &delim, &token, found_idx+key.slen);
+        if (found_idx == orig_input->slen)
+            goto on_return;
+
+        if (pj_stricmp2(&key, "tcptype") == 0) {
+            if (!tcp || cand->transport != PJ_CAND_UDP)
+                goto on_return;
+            if (!pj_stricmp2(&token, "active"))
+                cand->transport = PJ_CAND_TCP_ACTIVE;
+            else if (!pj_stricmp2(&token, "passive"))
+                cand->transport = PJ_CAND_TCP_PASSIVE;
+            else if (!pj_stricmp2(&token, "so"))
+                cand->transport = PJ_CAND_TCP_SO;
+            else
+                goto on_return;
+        } else if (pj_stricmp2(&key, "raddr") == 0) {
+            af = pj_strchr(&token, ':') ? pj_AF_INET6() : pj_AF_INET();
+            if (pj_sockaddr_init(af, &cand->rel_addr, &token, 0))
+                goto on_return;
+        } else if (pj_stricmp2(&key, "rport") == 0) {
+            if (pj_strtoul3(&token, &num, 10) || num > 65535)
+                goto on_return;
+            if (cand->rel_addr.addr.sa_family)
+                pj_sockaddr_set_port(&cand->rel_addr, (pj_uint16_t)num);
+        }
+    }
+    if (tcp && cand->transport == PJ_CAND_UDP)
+        goto on_return;
     status = PJ_SUCCESS;
 
 on_return:
@@ -1919,6 +1980,54 @@ static pj_status_t transport_media_create(pjmedia_transport *tp,
 }
 
 
+/* RFC 6544 section 4.5: describe the TCP default independently of the
+ * directions of the other candidates. Do not replace a DTLS setup role.
+ */
+static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
+                                      pj_pool_t *pool, pjmedia_sdp_media *m,
+                                      const pjmedia_sdp_session *remote,
+                                      unsigned index)
+{
+    pj_ice_sess_cand def;
+    pj_str_t role, connection = pj_str("new");
+    pjmedia_sdp_attr *a;
+    pj_status_t status;
+
+    if (!pjmedia_sdp_media_find_attr2(m, "candidate", NULL))
+        return PJ_SUCCESS;
+    status = pj_ice_strans_get_def_cand(tp_ice->ice_st, COMP_RTP, &def);
+    if (status != PJ_SUCCESS || def.transport == PJ_CAND_UDP)
+        return status;
+
+    if (!pjmedia_sdp_media_find_attr2(m, "setup", NULL)) {
+        role = def.transport == PJ_CAND_TCP_ACTIVE ? pj_str("active") :
+                                                   pj_str("passive");
+        if (remote) {
+            a = pjmedia_sdp_media_find_attr2(remote->media[index], "setup",
+                                             NULL);
+            if (!a)
+                a = pjmedia_sdp_attr_find2(remote->attr_count, remote->attr,
+                                            "setup", NULL);
+            if (a && !pj_stricmp2(&a->value, "passive"))
+                role = pj_str("active");
+            else if (!a || !pj_stricmp2(&a->value, "active"))
+                role = pj_str("passive");
+        }
+        if (!pj_stricmp2(&role, "active"))
+            m->desc.port = 9;
+        a = pjmedia_sdp_attr_create(pool, "setup", &role);
+        status = pjmedia_sdp_media_add_attr(m, a);
+        if (status != PJ_SUCCESS)
+            return status;
+    }
+    if (!pjmedia_sdp_media_find_attr2(m, "connection", NULL)) {
+        a = pjmedia_sdp_attr_create(pool, "connection", &connection);
+        return pjmedia_sdp_media_add_attr(m, a);
+    }
+    return PJ_SUCCESS;
+}
+
+
 static pj_status_t transport_encode_sdp(pjmedia_transport *tp,
                                         pj_pool_t *sdp_pool,
                                         pjmedia_sdp_session *sdp_local,
@@ -1970,6 +2079,11 @@ static pj_status_t transport_encode_sdp(pjmedia_transport *tp,
                                              media_index);
         }
     }
+
+    if (status == PJ_SUCCESS && pj_ice_strans_has_sess(tp_ice->ice_st))
+        status = encode_tcp_default(tp_ice, sdp_pool,
+                                    sdp_local->media[media_index], rem_sdp,
+                                    media_index);
 
     if (status==PJ_SUCCESS) {
         if (rem_sdp)

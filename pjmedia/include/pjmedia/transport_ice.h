@@ -451,7 +451,21 @@ PJ_DECL(pj_status_t) pjmedia_ice_trickle_send_local_cand(
                                             pj_bool_t *p_end_of_cand);
 
 /**
+ * Print the value of an SDP candidate attribute, without the "candidate:"
+ * prefix or a line terminator. TCP candidates include the RFC 6544 tcptype.
+ *
+ * @param buffer    Destination for the null-terminated attribute value.
+ * @param max_len   Buffer size, including space for the terminator.
+ * @param cand      Candidate to encode.
+ * @return          Number of characters excluding the terminator, or -1
+ *                  on invalid input or insufficient space.
+ */
+PJ_DECL(int) pjmedia_ice_print_cand(char *buffer, int max_len,
+                                   const pj_ice_sess_cand *cand);
+
+/**
  * Parse an ICE candidate attribute string into a pj_ice_sess_cand structure.
+ * TCP candidates require exactly one tcptype (active, passive or so).
  *
  * @param pool      Optional pool for string duplication. If NULL, the
  *                  foundation string will point to the input string.
