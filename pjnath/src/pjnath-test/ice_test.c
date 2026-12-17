@@ -3120,8 +3120,8 @@ int ice_tcp_deadline_test(void)
  * nominated check with a new mapped address adds a peer-reflexive pair that
  * no longer fits in the valid list.
  */
-#define VFULL_LCAND     2
-#define VFULL_RCAND     16
+#define VFULL_RCAND     PJ_MIN(PJ_ICE_MAX_CAND, PJ_ICE_MAX_CHECKS)
+#define VFULL_LCAND     ((PJ_ICE_MAX_CHECKS + VFULL_RCAND - 1) / VFULL_RCAND)
 
 struct vfull_pkt
 {
@@ -3148,6 +3148,7 @@ struct vfull_test
     unsigned         tsx_dst[PJ_ICE_MAX_CHECKS*2];
     unsigned         tsx_cnt;
     pj_bool_t        completed;
+    pj_status_t      status;
     pj_bool_t        shim_err;
     struct vfull_pkt txq;
 };
@@ -3278,26 +3279,34 @@ static pj_status_t vfull_on_tx_pkt(pj_ice_sess *ice, unsigned comp_id,
 static void vfull_on_ice_complete(pj_ice_sess *ice, pj_status_t status)
 {
     struct vfull_test *t = (struct vfull_test*) ice->user_data;
-    PJ_UNUSED_ARG(status);
-    if (ice == t->victim)
+    if (ice == t->victim) {
+        t->status = status;
         t->completed = PJ_TRUE;
+    }
 }
 
-static void vfull_poll(struct vfull_test *t, pj_stun_config *stun_cfg,
-                       unsigned msec)
+static pj_status_t vfull_run(struct vfull_test *t, pj_timer_heap_t *heap)
 {
-    pj_time_val stop, now;
+    pj_timer_entry *pace = &t->victim->clist.timer;
+    unsigned tick;
 
-    pj_gettimeofday(&stop);
-    stop.msec += msec;
-    pj_time_val_normalize(&stop);
-
-    for (;;) {
+    for (tick=0; tick<PJ_ICE_MAX_CHECKS+8 && !t->completed && !t->shim_err;
+         ++tick)
+    {
         struct vfull_pkt *p, *next;
         pj_bool_t hold = PJ_FALSE;
         unsigned i;
 
-        pj_timer_heap_poll(stun_cfg->timer_heap, NULL);
+        /* Drive the checklist without waiting Ta between checks. */
+        if (pj_timer_heap_cancel_if_active(heap, pace, PJ_FALSE)) {
+            pj_time_val now = {0, 0};
+            pj_status_t status = pj_timer_heap_schedule_w_grp_lock(
+                                        heap, pace, &now, PJ_TRUE,
+                                        t->victim->grp_lock);
+            if (status != PJ_SUCCESS)
+                return status;
+        }
+        pj_timer_heap_poll(heap, NULL);
 
         /* The peer holds its responses until every check has been sent,
          * so that all of them succeed before nomination starts.
@@ -3312,34 +3321,37 @@ static void vfull_poll(struct vfull_test *t, pj_stun_config *stun_cfg,
         }
 
         for (p=t->txq.next; p!=&t->txq; p=next) {
-            next = p->next;
-            if (hold && p->dst == t->victim)
+            if (hold && p->dst == t->victim) {
+                next = p->next;
                 continue;
-            pj_list_erase(p);
+            }
             pj_ice_sess_on_rx_pkt(p->dst, p->comp_id, p->transport_id,
                                   p->data, p->len, &p->src_addr,
                                   pj_sockaddr_get_len(&p->src_addr));
+            next = p->next;
+            pj_list_erase(p);
         }
-
-        pj_gettimeofday(&now);
-        if (PJ_TIME_VAL_GTE(now, stop))
-            break;
-        pj_thread_sleep(1);
     }
+    return t->completed ? PJ_SUCCESS : PJ_ETIMEDOUT;
 }
 
 int ice_valid_list_full_test(void)
 {
     app_sess_t app_sess;
-    struct vfull_test t;
+    struct vfull_test *t;
     pj_ice_sess_cb cb;
     pj_ice_sess_options opt;
-    pj_ice_sess_cand rcand[VFULL_LCAND > VFULL_RCAND ?
-                           VFULL_LCAND : VFULL_RCAND];
+    pj_ice_sess_cand *rcand;
     pj_str_t vufrag, vpass, pufrag, ppass, ip, fnd;
     unsigned i, cand_id;
     pj_status_t status;
     int rc = 0;
+
+    if (VFULL_LCAND >= PJ_ICE_MAX_CAND || VFULL_LCAND > PJ_MAXUINT8) {
+        PJ_LOG(1,(THIS_FILE, "Cannot fill the ICE checklist and leave room "
+                  "for a peer-reflexive candidate"));
+        return -11;
+    }
 
     PJ_LOG(3,(THIS_FILE, "ICE valid list full"));
     pj_log_push_indent();
@@ -3350,9 +3362,13 @@ int ice_valid_list_full_test(void)
         return -10;
     }
 
-    pj_bzero(&t, sizeof(t));
-    t.pool = app_sess.pool;
-    pj_list_init(&t.txq);
+    t = PJ_POOL_ZALLOC_T(app_sess.pool, struct vfull_test);
+    t->pool = app_sess.pool;
+    pj_list_init(&t->txq);
+    rcand = (pj_ice_sess_cand*)pj_pool_alloc(
+                t->pool, PJ_MAX(VFULL_LCAND, VFULL_RCAND) * sizeof(*rcand));
+    /* Keep STUN retransmissions out of the in-memory check burst. */
+    app_sess.stun_cfg.rto_msec = 30000;
 
     pj_bzero(&cb, sizeof(cb));
     cb.on_tx_pkt = &vfull_on_tx_pkt;
@@ -3366,97 +3382,103 @@ int ice_valid_list_full_test(void)
 
     status = pj_ice_sess_create(&app_sess.stun_cfg, "vfullUA1",
                                 PJ_ICE_SESS_ROLE_CONTROLLING, 1, &cb,
-                                &vufrag, &vpass, NULL, &t.victim);
+                                &vufrag, &vpass, NULL, &t->victim);
     if (status != PJ_SUCCESS) {
         rc = -20; goto on_return;
     }
-    t.victim->user_data = &t;
+    t->victim->user_data = t;
 
     /* Regular nomination, as used against an ICE lite peer */
-    pj_ice_sess_get_options(t.victim, &opt);
+    pj_ice_sess_get_options(t->victim, &opt);
     opt.aggressive = PJ_FALSE;
-    pj_ice_sess_set_options(t.victim, &opt);
+    pj_ice_sess_set_options(t->victim, &opt);
 
     status = pj_ice_sess_create(&app_sess.stun_cfg, "vfullUA2",
                                 PJ_ICE_SESS_ROLE_CONTROLLED, 1, &cb,
-                                &pufrag, &ppass, NULL, &t.peer);
+                                &pufrag, &ppass, NULL, &t->peer);
     if (status != PJ_SUCCESS) {
         rc = -21; goto on_return;
     }
-    t.peer->user_data = &t;
+    t->peer->user_data = t;
 
     fnd = pj_str((char*)"Hhost");
     for (i=0; i<VFULL_LCAND; ++i) {
-        pj_sockaddr_init(pj_AF_INET(), &t.laddr[i], &ip,
+        pj_sockaddr_init(pj_AF_INET(), &t->laddr[i], &ip,
                          (pj_uint16_t)(34201 + i));
-        status = pj_ice_sess_add_cand(t.victim, 1, i+1,
+        status = pj_ice_sess_add_cand(t->victim, 1, i+1,
                                       PJ_ICE_CAND_TYPE_HOST,
                                       (pj_uint16_t)(65535 - i), &fnd,
-                                      &t.laddr[i], &t.laddr[i], &t.laddr[i],
-                                      pj_sockaddr_get_len(&t.laddr[i]),
+                                      &t->laddr[i], &t->laddr[i], &t->laddr[i],
+                                      pj_sockaddr_get_len(&t->laddr[i]),
                                       &cand_id, PJ_CAND_UDP);
         if (status != PJ_SUCCESS) {
             rc = -22; goto on_return;
         }
     }
     for (i=0; i<VFULL_RCAND; ++i) {
-        pj_sockaddr_init(pj_AF_INET(), &t.raddr[i], &ip,
+        pj_sockaddr_init(pj_AF_INET(), &t->raddr[i], &ip,
                          (pj_uint16_t)(34301 + i));
-        status = pj_ice_sess_add_cand(t.peer, 1, 1,
+        status = pj_ice_sess_add_cand(t->peer, 1, 1,
                                       PJ_ICE_CAND_TYPE_HOST,
                                       (pj_uint16_t)(65535 - i), &fnd,
-                                      &t.raddr[i], &t.raddr[i], &t.raddr[i],
-                                      pj_sockaddr_get_len(&t.raddr[i]),
+                                      &t->raddr[i], &t->raddr[i], &t->raddr[i],
+                                      pj_sockaddr_get_len(&t->raddr[i]),
                                       &cand_id, PJ_CAND_UDP);
         if (status != PJ_SUCCESS) {
             rc = -23; goto on_return;
         }
-        rcand[i] = t.peer->lcand[cand_id];
+        rcand[i] = t->peer->lcand[cand_id];
     }
 
-    if (pj_ice_sess_create_check_list(t.victim, &pufrag, &ppass,
+    if (pj_ice_sess_create_check_list(t->victim, &pufrag, &ppass,
                                       VFULL_RCAND, rcand))
     {
         rc = -24; goto on_return;
     }
     for (i=0; i<VFULL_LCAND; ++i)
-        rcand[i] = t.victim->lcand[i];
-    if (pj_ice_sess_create_check_list(t.peer, &vufrag, &vpass,
+        rcand[i] = t->victim->lcand[i];
+    if (pj_ice_sess_create_check_list(t->peer, &vufrag, &vpass,
                                       VFULL_LCAND, rcand))
     {
         rc = -25; goto on_return;
     }
 
-    if (t.victim->clist.count != PJ_ICE_MAX_CHECKS) {
-        PJ_LOG(1,(THIS_FILE, INDENT "err: expecting %d checks, got %d",
-                  PJ_ICE_MAX_CHECKS, t.victim->clist.count));
+    if (t->victim->clist.count != PJ_ICE_MAX_CHECKS) {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: expecting %u checks, got %u",
+                  (unsigned)PJ_ICE_MAX_CHECKS, t->victim->clist.count));
         rc = -26; goto on_return;
     }
 
-    pj_ice_sess_start_check(t.victim);
-
-    for (i=0; i<50 && !t.completed; ++i)
-        vfull_poll(&t, &app_sess.stun_cfg, 100);
-
-    if (t.victim->valid_list.count > PJ_ICE_MAX_CHECKS) {
-        PJ_LOG(1,(THIS_FILE, INDENT "err: valid list overflow, count=%d",
-                  t.victim->valid_list.count));
-        rc = -27; goto on_return;
-    }
-    if (t.fake_cnt == 0) {
-        PJ_LOG(1,(THIS_FILE, INDENT "err: nominated check not sent"));
-        rc = -28; goto on_return;
-    }
-    if (t.shim_err) {
+    status = pj_ice_sess_start_check(t->victim);
+    if (status == PJ_SUCCESS)
+        status = vfull_run(t, app_sess.stun_cfg.timer_heap);
+    if (t->shim_err) {
         PJ_LOG(1,(THIS_FILE, INDENT "err: transport shim saw an "
                   "unexpected packet"));
+        rc = -27; goto on_return;
+    }
+    if (status != PJ_SUCCESS) {
+        app_perror(INDENT "err: driving ICE checks", status);
+        rc = -28; goto on_return;
+    }
+    for (i=0; i<t->victim->clist.count; ++i) {
+        const pj_ice_sess_check *check = &t->victim->clist.checks[i];
+        if (check->nominated && check->err_code == PJ_ETOOMANY)
+            break;
+    }
+    if (!t->fake_cnt || t->status != PJNATH_EICEFAILED ||
+        t->victim->valid_list.count != PJ_ICE_MAX_CHECKS ||
+        i == t->victim->clist.count)
+    {
+        PJ_LOG(1,(THIS_FILE, INDENT "err: expected nomination to hit the "
+                  "full-list guard (status=%d, valid pairs=%u)",
+                  t->status, t->victim->valid_list.count));
         rc = -29; goto on_return;
     }
 
 on_return:
-    if (t.victim) pj_ice_sess_destroy(t.victim);
-    if (t.peer) pj_ice_sess_destroy(t.peer);
-    pj_list_init(&t.txq);
+    if (t->victim) pj_ice_sess_destroy(t->victim);
+    if (t->peer) pj_ice_sess_destroy(t->peer);
     destroy_stun_config(&app_sess);
     pj_log_pop_indent();
 
