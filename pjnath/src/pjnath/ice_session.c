@@ -149,6 +149,13 @@ typedef struct tcp_request
     pj_time_val deadline;
 } tcp_request;
 
+/* rcand->checked is shared by all local paths to that address. */
+typedef struct udp_request
+{
+    pj_ice_msg_data msg;
+    pj_bool_t reciprocated;
+} udp_request;
+
 
 /* Forward declarations */
 static void on_timer(pj_timer_heap_t *th, pj_timer_entry *te);
@@ -1048,7 +1055,17 @@ PJ_INLINE(int) CMP_CHECK_STATE(const pj_ice_sess_check *c1,
 PJ_INLINE(int) CMP_CHECK_PRIO(const pj_ice_sess_check *c1,
                               const pj_ice_sess_check *c2)
 {
-    return pj_cmp_timestamp(&c1->prio, &c2->prio);
+    int cmp = pj_cmp_timestamp(&c1->prio, &c2->prio);
+
+    /* Break dual-stack ties consistently on both agents, irrespective
+     * of the order of candidate discovery and STUN replies.
+     */
+    if (!cmp && c1->lcand->addr.addr.sa_family !=
+                c2->lcand->addr.addr.sa_family)
+    {
+        return c1->lcand->addr.addr.sa_family == pj_AF_INET6() ? 1 : -1;
+    }
+    return cmp;
 }
 
 
@@ -1845,6 +1862,23 @@ static void on_nomination_timeout(pj_ice_sess *ice)
     start_nominated_check(ice);
 }
 
+/* Aggressive nominations may get replies in opposite orders on the
+ * two agents. Let a better, reciprocated nomination finish or time out
+ * on its own STUN transaction before committing to a lower priority.
+ */
+static pj_bool_t pending_nomination(const pj_ice_sess *ice,
+                                    const pj_ice_sess_check *c)
+{
+    const pj_ice_sess_comp *comp = find_comp(ice, c->lcand->comp_id);
+
+    return ice->opt.aggressive && comp && comp->nominated_check &&
+           c->nominated &&
+           c->state == PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS && c->tdata &&
+           c->lcand->transport == PJ_CAND_UDP &&
+           ((const udp_request*)c->tdata->token)->reciprocated &&
+           CMP_CHECK_PRIO(c, comp->nominated_check) > 0;
+}
+
 /* Check if ICE nego completed */
 static pj_bool_t check_ice_complete(pj_ice_sess *ice)
 {
@@ -1876,7 +1910,12 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
             break;
     }
     if (i == ice->comp_cnt) {
-        /* All components have nominated pair */
+        if (ice->opt.aggressive) {
+            for (i=0; i<ice->clist.count; ++i) {
+                if (pending_nomination(ice, &ice->clist.checks[i]))
+                    return PJ_FALSE;
+            }
+        }
         on_ice_complete(ice, PJ_SUCCESS);
         return PJ_TRUE;
     }
@@ -2185,7 +2224,7 @@ static pj_bool_t on_check_complete(pj_ice_sess *ice,
                                 CMP_CHECK_PRIO(c, check) < 0)) {
 
                     /* State is IN_PROGRESS, cancel transaction */
-                    if (c->tdata) {
+                    if (c->tdata && !pending_nomination(ice, c)) {
                         LOG5((ice->obj_name,
                              "Cancelling check %s (In Progress)",
                              dump_check(ice->tmp.txt, sizeof(ice->tmp.txt),
@@ -2807,7 +2846,8 @@ static pj_status_t send_connectivity_check(pj_ice_sess *ice,
 static pj_status_t begin_check(pj_ice_sess *ice,
                                pj_ice_sess_checklist *clist,
                                unsigned check_id,
-                               pj_bool_t nominate)
+                               pj_bool_t nominate,
+                               pj_bool_t triggered)
 {
     pj_ice_sess_comp *comp;
     pj_ice_msg_data *msg_data;
@@ -2847,6 +2887,10 @@ static pj_status_t begin_check(pj_ice_sess *ice,
      */
     if (lcand->transport == PJ_CAND_TCP_ACTIVE) {
         tcp_request *req = PJ_POOL_ZALLOC_T(check->tdata->pool, tcp_request);
+        msg_data = &req->msg;
+    } else if (lcand->transport == PJ_CAND_UDP) {
+        udp_request *req = PJ_POOL_ZALLOC_T(check->tdata->pool, udp_request);
+        req->reciprocated = triggered;
         msg_data = &req->msg;
     } else {
         msg_data = PJ_POOL_ZALLOC_T(check->tdata->pool, pj_ice_msg_data);
@@ -2960,9 +3004,9 @@ static pj_status_t begin_check(pj_ice_sess *ice,
  * need not be another pacing tick to notice a synchronous send error.
  */
 static void perform_check(pj_ice_sess *ice, pj_ice_sess_checklist *clist,
-                          unsigned id, pj_bool_t nominate)
+                          unsigned id, pj_bool_t nominate, pj_bool_t triggered)
 {
-    pj_status_t status = begin_check(ice, clist, id, nominate);
+    pj_status_t status = begin_check(ice, clist, id, nominate, triggered);
 
     if (status != PJ_SUCCESS && status != PJ_EPENDING) {
         pj_ice_sess_check *check = &clist->checks[id];
@@ -3085,7 +3129,7 @@ static pj_status_t start_periodic_check(pj_timer_heap_t *th,
         check = retry ? retry : frozen;
     if (check) {
         perform_check(ice, clist, (unsigned)GET_CHECK_ID(clist, check),
-                      ice->is_nominating);
+                      ice->is_nominating, PJ_FALSE);
         timeout.sec = 0;
         timeout.msec = PJ_ICE_TA_VAL;
         pj_time_val_normalize(&timeout);
@@ -3605,7 +3649,9 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
             pj_log_push_indent();
             check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_WAITING, 0);
             perform_check(ice, clist, ckid,
-                          check->nominated || ice->is_nominating);
+                          check->nominated || ice->is_nominating,
+                          check->lcand->transport == PJ_CAND_UDP &&
+                          ((const udp_request*)token)->reciprocated);
             pj_log_pop_indent();
             pj_grp_lock_release(ice->grp_lock);
             return;
@@ -4300,19 +4346,33 @@ static void handle_incoming_check(pj_ice_sess *ice,
                 LOG5((ice->obj_name, "Performing triggered check for "
                       "check %d",i));
                 pj_log_push_indent();
-                perform_check(ice, &ice->clist, i, nominate);
+                perform_check(ice, &ice->clist, i, nominate, PJ_TRUE);
                 pj_log_pop_indent();
             }
         } else if (c->state == PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS &&
                    c->lcand->transport == PJ_CAND_UDP)
         {
+            pj_status_t status;
+            pj_stun_tx_data *request = c->tdata;
+
+            ((udp_request*)c->tdata->token)->reciprocated = PJ_TRUE;
             /* Should retransmit immediately
              */
             LOG5((ice->obj_name, "Triggered check for check %d not performed "
                   "because it's in progress. Retransmitting", i));
             pj_log_push_indent();
-            pj_stun_session_retransmit_req(comp->stun_sess, c->tdata, PJ_FALSE);
+            status = pj_stun_session_retransmit_req(comp->stun_sess, request,
+                                                    PJ_FALSE);
             pj_log_pop_indent();
+            /* This error cancels the transaction timer, so it cannot
+             * deliver a later completion to unblock nomination.
+             */
+            if (status == PJ_EINVALIDOP && !ice->is_destroying &&
+                c->tdata == request)
+            {
+                pj_stun_session_cancel_req(comp->stun_sess, request,
+                                           PJ_TRUE, status);
+            }
 
         } else if (c->state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED) {
             /* Check complete for this component.
@@ -4399,7 +4459,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
             nominate = (c->nominated || ice->is_nominating);
 
             pj_log_push_indent();
-            perform_check(ice, &ice->clist, check_id, nominate);
+            perform_check(ice, &ice->clist, check_id, nominate, PJ_TRUE);
             pj_log_pop_indent();
         }
 

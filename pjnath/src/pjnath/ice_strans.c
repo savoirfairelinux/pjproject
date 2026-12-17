@@ -861,7 +861,8 @@ static pj_status_t add_stun_and_host(pj_ice_strans *ice_st,
                     cand = &comp->cand_list[comp->cand_cnt];
                     cand->type = PJ_ICE_CAND_TYPE_HOST;
                     cand->status = PJ_SUCCESS;
-                    cand->local_pref = (pj_uint16_t)(HOST_PREF - cand_cnt);
+                    cand->local_pref = (pj_uint16_t)(HOST_PREF -
+                                                      comp->cand_cnt);
                     cand->transport_id = CREATE_TP_ID(TP_STUN, idx);
                     cand->comp_id = (pj_uint8_t)comp->comp_id;
                     cand->transport =
@@ -979,7 +980,7 @@ static pj_status_t add_local_candidate(pj_ice_sess_cand *cand,
 
     cand->type = PJ_ICE_CAND_TYPE_HOST;
     cand->status = PJ_SUCCESS;
-    cand->local_pref = (pj_uint16_t)(HOST_PREF - *cand_cnt);
+    cand->local_pref = (pj_uint16_t)(HOST_PREF - comp->cand_cnt);
     cand->transport_id = CREATE_TP_ID(TP_STUN, idx);
     cand->comp_id = (pj_uint8_t)comp->comp_id;
     cand->transport = transport;

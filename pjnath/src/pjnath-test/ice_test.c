@@ -4149,10 +4149,141 @@ done:
     return rc;
 }
 
+#if USE_IPV6
+static pj_status_t wvp_add_ipv6(struct wvp_sess *s)
+{
+    pj_str_t loopback = pj_str((char*)"::1");
+    pj_str_t fnd = pj_str((char*)"Hipv6");
+    pj_status_t status;
+    unsigned id;
+
+    status = pj_sockaddr_init(pj_AF_INET6(), &s->addr, &loopback,
+                              pj_sockaddr_get_port(&s->addr));
+    if (status != PJ_SUCCESS)
+        return status;
+    return pj_ice_sess_add_cand(s->ice, 1, WVP_TP_ID+1, PJ_ICE_CAND_TYPE_HOST,
+                                65535, &fnd, &s->addr, &s->addr, &s->addr,
+                                pj_sockaddr_get_len(&s->addr), &id,
+                                PJ_CAND_UDP);
+}
+#endif
+
+/* The less preferred response arrives first, after the peer has already
+ * checked the preferred path. Also cover a lost first response.
+ */
+static int aggressive_nomination_run(pj_bool_t drop_first)
+{
+    app_sess_t app;
+    struct wvp_test t;
+    struct wvp_sess a, b;
+    struct wvp_pkt *first;
+    pj_ice_sess_cand remote[2];
+    const pj_ice_sess_check *selected;
+    unsigned i;
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -50;
+    pj_bzero(&t, sizeof(t));
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+    pj_list_init(&t.txq);
+    app.stun_cfg.rto_msec = 3000;
+    t.stun_cfg = &app.stun_cfg;
+    t.pool = app.pool;
+    t.caller = &a;
+    t.callee = &b;
+    if (wvp_create_sess(&t, &a, "controller", PJ_ICE_SESS_ROLE_CONTROLLING,
+                        34510, -2) ||
+        wvp_create_sess(&t, &b, "peer", PJ_ICE_SESS_ROLE_CONTROLLED,
+                        34511, -2))
+    {
+        rc = -51; goto done;
+    }
+    wvp_init_rcand(&remote[0], &b.addr);
+    remote[1] = remote[0];
+#if USE_IPV6
+    if (!drop_first) {
+        /* Equal priorities, with IPv4 listed first on the local side. */
+        if (wvp_add_ipv6(&a) || wvp_add_ipv6(&b)) {
+            rc = -58; goto done;
+        }
+        wvp_init_rcand(&remote[0], &b.addr);
+    } else
+#endif
+    {
+        --remote[1].prio;
+        if (pj_sockaddr_set_port(&remote[1].addr, 34512)) {
+            rc = -59; goto done;
+        }
+    }
+    if (pj_ice_sess_create_check_list(b.ice, &a.ufrag, &a.pass,
+                                       a.ice->lcand_cnt,
+                                       a.ice->lcand) ||
+        pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 2, remote) ||
+        pj_ice_sess_start_check(a.ice))
+    {
+        rc = -52; goto done;
+    }
+    pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+    if (pj_list_empty(&t.txq)) {
+        rc = -53; goto done;
+    }
+    wvp_deliver_next(&t);
+    if (pj_list_size(&t.txq) != 2) {
+        rc = -54; goto done;
+    }
+    first = t.txq.next;
+    pj_list_erase(first);
+    wvp_deliver_next(&t);
+    pj_list_init(&t.txq);
+
+    /* Answer only from the second address until its check succeeds. */
+    a.addr = a.ice->lcand[0].addr;
+    b.addr = remote[1].addr;
+    for (i=0; i<200 && !a.ice->comp[0].nominated_check; ++i) {
+        pj_thread_sleep(5);
+        wvp_poll(&t, 0);
+    }
+    if (!a.ice->comp[0].nominated_check || a.ice->is_complete) {
+        rc = -55; goto done;
+    }
+    if (!drop_first) {
+        pj_list_push_front(&t.txq, first);
+        wvp_deliver_next(&t);
+    } else {
+        pj_stun_tx_data *request = a.ice->clist.checks[0].tdata;
+        if (!request ||
+            pj_stun_session_cancel_req(a.ice->comp[0].stun_sess, request,
+                                       PJ_TRUE, PJNATH_ESTUNTIMEDOUT))
+        {
+            rc = -57; goto done;
+        }
+    }
+    for (i=0; i<200 && !a.completed; ++i)
+        wvp_poll(&t, 5);
+    selected = a.ice->comp[0].nominated_check;
+    if (t.shim_err || a.status != PJ_SUCCESS || !selected ||
+        pj_sockaddr_cmp(&selected->rcand->addr, &remote[drop_first].addr))
+    {
+        rc = -56;
+    }
+done:
+    if (a.ice) pj_ice_sess_destroy(a.ice);
+    if (b.ice) pj_ice_sess_destroy(b.ice);
+    destroy_stun_config(&app);
+    return rc;
+}
+
 int ice_shared_tp_nom_test(void)
 {
     unsigned i, count = STNOM_DIRECT;
     int rc = role_priority_run();
+
+    if (!rc)
+        rc = aggressive_nomination_run(PJ_FALSE);
+    if (!rc)
+        rc = aggressive_nomination_run(PJ_TRUE);
 
     PJ_LOG(3,(THIS_FILE, "ICE regular nomination with shared transport"));
     pj_log_push_indent();
