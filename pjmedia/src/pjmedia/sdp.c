@@ -1950,6 +1950,10 @@ PJ_DEF(pj_uint32_t) pjmedia_sdp_transport_get_proto(const pj_str_t *tp)
             return PJMEDIA_TP_PROTO_TCP | PJMEDIA_TP_PROTO_RTP_SAVP;
         if (!pj_stricmp2(&rest, "RTP/SAVPF"))
             return PJMEDIA_TP_PROTO_TCP | PJMEDIA_TP_PROTO_RTP_SAVPF;
+        if (!pj_stricmp2(&rest, "DTLS/RTP/SAVP"))
+            return PJMEDIA_TP_PROTO_TCP | PJMEDIA_TP_PROTO_DTLS_SRTP;
+        if (!pj_stricmp2(&rest, "DTLS/RTP/SAVPF"))
+            return PJMEDIA_TP_PROTO_TCP | PJMEDIA_TP_PROTO_DTLS_SRTPF;
     } else if (pj_stricmp2(&token, "UDP") == 0) {
         /* Starts with "UDP" */
 

@@ -1653,6 +1653,8 @@ static pj_status_t dtls_media_create( pjmedia_transport *tp,
         /* Get media transport proto */
         rem_proto = pjmedia_sdp_transport_get_proto(&m_rem->desc.transport);
         if (!PJMEDIA_TP_PROTO_HAS_FLAG(rem_proto, PJMEDIA_TP_PROTO_RTP_AVP) ||
+            ((rem_proto & PJMEDIA_TP_PROTO_TCP) &&
+             ds->srtp->member_tp->type != PJMEDIA_TRANSPORT_TYPE_ICE) ||
             !attr_fp)
         {
             /* Remote doesn't signal DTLS-SRTP */
@@ -1824,12 +1826,16 @@ static pj_status_t dtls_encode_sdp( pjmedia_transport *tp,
         }
     }
 
-    /* Set media transport to UDP/TLS/RTP/SAVP if we are the offerer,
-     * otherwise just match it to the offer (currently we only accept
-     * UDP/TLS/RTP/SAVP in remote offer though).
-     */
+    /* RFC 7850 distinguishes DTLS over framed TCP from DTLS over UDP. */
     if (ds->srtp->offerer_side) {
-        m_loc->desc.transport = ID_TP_DTLS_SRTP;
+        unsigned proto = pjmedia_sdp_transport_get_proto(&m_loc->desc.transport);
+        if (proto & PJMEDIA_TP_PROTO_TCP) {
+            m_loc->desc.transport = (proto & PJMEDIA_TP_PROFILE_RTCP_FB) ?
+                                    pj_str("TCP/DTLS/RTP/SAVPF") :
+                                    pj_str("TCP/DTLS/RTP/SAVP");
+        } else {
+            m_loc->desc.transport = ID_TP_DTLS_SRTP;
+        }
     } else {
         m_loc->desc.transport = 
                             sdp_remote->media[media_index]->desc.transport;

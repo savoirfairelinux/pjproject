@@ -1027,10 +1027,11 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
             (a_rtcp = pjmedia_sdp_attr_find(m->attr_count, m->attr, 
                                             &STR_RTCP, 0)) != NULL) 
         {
+            pj_sockaddr rtcp = check->lcand->addr;
+            if (check->lcand->transport == PJ_CAND_TCP_ACTIVE)
+                pj_sockaddr_set_port(&rtcp, 9);
             pjmedia_sdp_attr_remove(&m->attr_count, m->attr, a_rtcp);
-
-            a_rtcp = pjmedia_sdp_attr_create_rtcp(sdp_pool, 
-                                                  &check->lcand->addr);
+            a_rtcp = pjmedia_sdp_attr_create_rtcp(sdp_pool, &rtcp);
             if (a_rtcp)
                 pjmedia_sdp_attr_add(&m->attr_count, m->attr, a_rtcp);
         }
@@ -1200,7 +1201,9 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
 
         add_attr = PJ_POOL_ZALLOC_T(sdp_pool, pjmedia_sdp_attr);
         add_attr->name = STR_RTCP_MUX;
-        m->attr[m->attr_count++] = add_attr;
+        status = pjmedia_sdp_media_add_attr(m, add_attr);
+        if (status != PJ_SUCCESS)
+            return status;
     }
 
     /* Add trickle ICE attributes */
@@ -1646,16 +1649,14 @@ static pj_status_t verify_ice_sdp(struct transport_ice *tp_ice,
         sdp_state->has_trickle = pjmedia_ice_sdp_has_trickle(rem_sdp,
                                                              media_index);
 
-        /* Reset ICE mismatch flag if conn addr is default address */
-        if (sdp_state->ice_mismatch && sdp_state->has_trickle) {
-            pj_sockaddr def_addr;
-            pj_sockaddr_init(rem_af, &def_addr, NULL, 9);
-            if (pj_sockaddr_cmp(&rem_conn_addr, &def_addr)==0)
-                sdp_state->ice_mismatch = PJ_FALSE;
-        }
     } else {
         sdp_state->has_trickle = PJ_FALSE;
     }
+    /* RFC 8839 section 4.3.2 also permits a placeholder when the answer
+     * has candidates but none using the offered default transport.
+     */
+    if (!pj_sockaddr_has_addr(&rem_conn_addr) && rem_m->desc.port == 9)
+        sdp_state->ice_mismatch = PJ_FALSE;
 
     PJ_LOG(4,(tp_ice->base.name, 
               "Processing SDP: support ICE=%u, common comp_cnt=%u, "
@@ -2007,8 +2008,12 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
     char addr[PJ_INET6_ADDRSTRLEN];
     pj_status_t status;
 
-    if (!m->desc.port || !pjmedia_sdp_media_find_attr2(m, "candidate", NULL))
+    if (!m->desc.port || !pjmedia_sdp_media_find_attr2(m, "ice-ufrag", NULL))
         return PJ_SUCCESS;
+    if (rem)
+        pj_strdup(pool, &m->desc.transport, &rem->desc.transport);
+    if (!pjmedia_sdp_media_find_attr2(m, "candidate", NULL))
+        goto placeholder;
     status = pj_ice_strans_get_def_cand(tp_ice->ice_st, COMP_RTP, &def);
     if (status != PJ_SUCCESS)
         return status;
@@ -2026,7 +2031,7 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
         for (i=0; i<cnt && !pj_sockaddr_has_addr(&cands[i].addr); ++i)
             ;
         if (i == cnt)
-            return PJ_SUCCESS;
+            goto placeholder;
         def = cands[i];
     }
     if (def.transport == PJ_CAND_UDP && !tcp_offer)
@@ -2036,7 +2041,9 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
                    pjmedia_sdp_attr_find2(remote->attr_count, remote->attr,
                                           "fingerprint", NULL));
     required = def.transport;
-    if (rem && !dtls) {
+    if (rem && !tcp_offer) {
+        required = PJ_CAND_UDP;
+    } else if (rem && !dtls) {
         a = pjmedia_sdp_media_find_attr2(rem, "setup", NULL);
         if (!a)
             a = pjmedia_sdp_attr_find2(remote->attr_count, remote->attr,
@@ -2051,10 +2058,12 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
         } else {
             return PJMEDIA_SDP_EINPROTO;
         }
+    } else if (tcp_offer && required == PJ_CAND_UDP) {
+        required = PJ_CAND_TCP_ACTIVE;
     }
     if (def.transport != required) {
         if (existing)
-            return PJMEDIA_SDP_EINPROTO;
+            goto placeholder;
         status = pj_ice_strans_enum_cands(tp_ice->ice_st, COMP_RTP,
                                           &cnt, cands);
         if (status != PJ_SUCCESS)
@@ -2065,7 +2074,7 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
                 break;
         }
         if (i == cnt)
-            return PJMEDIA_SDP_EINPROTO;
+            goto placeholder;
         def = cands[i];
     }
     if (!m->conn) {
@@ -2078,9 +2087,9 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
                pj_sockaddr_print(&def.addr, addr, sizeof(addr), 0));
     m->desc.port = def.transport == PJ_CAND_TCP_ACTIVE ? 9 :
                    pj_sockaddr_get_port(&def.addr);
-    if (rem) {
-        pj_strdup(pool, &m->desc.transport, &rem->desc.transport);
-    } else {
+    if (def.transport == PJ_CAND_UDP)
+        return PJ_SUCCESS;
+    if (!rem) {
         m->desc.transport = (pjmedia_sdp_transport_get_proto(&m->desc.transport)
                              & PJMEDIA_TP_PROFILE_RTCP_FB) ?
                             pj_str("TCP/RTP/AVPF") : pj_str("TCP/RTP/AVP");
@@ -2098,6 +2107,17 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
     pjmedia_sdp_media_remove_all_attr(m, "connection");
     a = pjmedia_sdp_attr_create(pool, "connection", &connection);
     return pjmedia_sdp_media_add_attr(m, a);
+
+placeholder:
+    if (!m->conn) {
+        m->conn = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_conn);
+        m->conn->net_type = pj_str("IN");
+        m->conn->addr_type = pj_str("IP4");
+    }
+    m->conn->addr = !pj_stricmp2(&m->conn->addr_type, "IP6") ?
+                    pj_str("::") : pj_str("0.0.0.0");
+    m->desc.port = 9;
+    return PJ_SUCCESS;
 }
 
 

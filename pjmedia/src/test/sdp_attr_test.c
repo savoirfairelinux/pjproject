@@ -270,14 +270,15 @@ static int ice_candidate_test(pj_pool_t *pool)
 
 
 #if PJ_HAS_TCP
-static int ice_tcp_sdp_test(pj_pool_t *pool)
+static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
+                            pj_bool_t mixed)
 {
     pjmedia_endpt *endpt;
     pjmedia_transport *tp[2] = {NULL, NULL};
     pj_ice_strans_cfg *cfg = PJ_POOL_ALLOC_T(pool, pj_ice_strans_cfg);
     pj_timer_heap_t *timer = NULL;
     pj_str_t loop = pj_str("127.0.0.1");
-    pjmedia_sdp_session *offer = NULL, *wire[2], *reoffer = NULL;
+    pjmedia_sdp_session *offer = NULL, *wire[2], *updated[2];
     pjmedia_sdp_attr *connection;
     unsigned ready = 0;
     unsigned i;
@@ -292,6 +293,7 @@ static int ice_tcp_sdp_test(pj_pool_t *pool)
                         pjmedia_endpt_get_ioqueue(endpt), timer);
     cfg->stun.conn_type = PJ_STUN_TP_TCP;
     cfg->stun.loop_addr = PJ_TRUE;
+    cfg->opt.aggressive = PJ_FALSE;
     PJ_TEST_SUCCESS(pj_sockaddr_init(pj_AF_INET(), &cfg->stun.cfg.bound_addr,
                                      &loop, 0), NULL, {rc = -412; goto done;});
 
@@ -300,14 +302,21 @@ static int ice_tcp_sdp_test(pj_pool_t *pool)
         pjmedia_sdp_media *m;
         pjmedia_sdp_attr *a;
         pjmedia_transport_info info;
-        pj_ice_sess_cand c[2];
+        pj_ice_sess_cand c[4];
         unsigned count = PJ_ARRAY_SIZE(c);
         char *buf = pj_pool_alloc(pool, 4096);
         int len;
         char text[] = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\n"
                       "c=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
 
-        PJ_TEST_SUCCESS(pjmedia_ice_create(endpt, "tcp", 1, cfg, NULL,
+#if PJ_ICE_MAX_STUN >= 2
+        if (mixed) {
+            cfg->stun_tp_cnt = i ? 1 : 2;
+            cfg->stun_tp[0] = cfg->stun_tp[1] = cfg->stun;
+            cfg->stun_tp[1-i].conn_type = PJ_STUN_TP_UDP;
+        }
+#endif
+        PJ_TEST_SUCCESS(pjmedia_ice_create(endpt, "tcp", components, cfg, NULL,
                         &tp[i]), NULL, {rc = -413; goto done;});
         PJ_TEST_SUCCESS(pjmedia_transport_media_create(tp[i], pool, 0,
                         offer, 0), NULL, {rc = -414; goto done;});
@@ -318,8 +327,12 @@ static int ice_tcp_sdp_test(pj_pool_t *pool)
                         NULL, {rc = -416; goto done;});
         m = sdp->media[0];
         m->desc.port = pj_sockaddr_get_port(&info.sock_info.rtp_addr_name);
-        if (!i)
-            reoffer = pjmedia_sdp_session_clone(pool, sdp);
+        if (components == 2) {
+            a = pjmedia_sdp_attr_create_rtcp(pool, &info.sock_info.rtcp_addr_name);
+            PJ_TEST_SUCCESS(pjmedia_sdp_media_add_attr(m, a), NULL,
+                            {rc = -435; goto done;});
+        }
+        updated[i] = pjmedia_sdp_session_clone(pool, sdp);
         PJ_TEST_SUCCESS(pjmedia_transport_encode_sdp(tp[i], pool, sdp, offer,
                         0), NULL, {rc = -417; goto done;});
         len = pjmedia_sdp_print(sdp, buf, 4095);
@@ -331,15 +344,25 @@ static int ice_tcp_sdp_test(pj_pool_t *pool)
         m = sdp->media[0];
         PJ_TEST_EQ(pj_stricmp2(&m->desc.transport, "TCP/RTP/AVP"), 0, NULL,
                    {rc = -426; goto done;});
+        PJ_TEST_SUCCESS(pjmedia_ice_trickle_decode_sdp(sdp, 0, NULL, NULL,
+                        NULL, &count, c, NULL), NULL, {rc = -420; goto done;});
+        if (mixed && i) {
+            PJ_TEST_EQ(count, 1, NULL, {rc = -436; goto done;});
+            PJ_TEST_EQ(c[0].transport, PJ_CAND_UDP, NULL,
+                       {rc = -437; goto done;});
+            PJ_TEST_TRUE(m->desc.port == 9 && m->conn &&
+                         !pj_strcmp2(&m->conn->addr, "0.0.0.0"), NULL,
+                         {rc = -438; goto done;});
+            continue;
+        }
         a = pjmedia_sdp_media_find_attr2(m, "setup", NULL);
         PJ_TEST_TRUE(a && !pj_strcmp2(&a->value, i ? "active" : "passive"),
                      NULL, {rc = -418; goto done;});
         a = pjmedia_sdp_media_find_attr2(m, "connection", NULL);
         PJ_TEST_TRUE(a && !pj_strcmp2(&a->value, "new"), NULL,
                      {rc = -419; goto done;});
-        PJ_TEST_SUCCESS(pjmedia_ice_trickle_decode_sdp(sdp, 0, NULL, NULL,
-                        NULL, &count, c, NULL), NULL, {rc = -420; goto done;});
-        PJ_TEST_EQ(count, 2, NULL, {rc = -421; goto done;});
+        PJ_TEST_EQ(count, mixed ? 3 : 2*components, NULL,
+                   {rc = -421; goto done;});
         PJ_TEST_EQ(c[0].transport, PJ_CAND_TCP_PASSIVE, NULL,
                    {rc = -422; goto done;});
         PJ_TEST_EQ(c[1].transport, PJ_CAND_TCP_ACTIVE, NULL,
@@ -376,12 +399,20 @@ static int ice_tcp_sdp_test(pj_pool_t *pool)
         }
     }
     PJ_TEST_EQ(ready, 3, NULL, {rc = -432; goto done;});
-    PJ_TEST_SUCCESS(pjmedia_transport_encode_sdp(tp[0], pool, reoffer,
-                    NULL, 0), NULL, {rc = -433; goto done;});
-    connection = pjmedia_sdp_media_find_attr2(reoffer->media[0], "connection",
-                                              NULL);
-    PJ_TEST_TRUE(connection && !pj_strcmp2(&connection->value, "existing"),
-                 NULL, {rc = -434; goto done;});
+    for (i=0; i<2; ++i) {
+        PJ_TEST_SUCCESS(pjmedia_transport_encode_sdp(tp[i], pool, updated[i],
+                        i ? updated[0] : NULL, 0), NULL, {rc = -433; goto done;});
+        if (mixed) {
+            PJ_TEST_EQ(pj_stricmp2(&updated[i]->media[0]->desc.transport,
+                                   "RTP/AVP"), 0, NULL,
+                       {rc = -439; goto done;});
+            continue;
+        }
+        connection = pjmedia_sdp_media_find_attr2(updated[i]->media[0],
+                                                  "connection", NULL);
+        PJ_TEST_TRUE(connection && !pj_strcmp2(&connection->value, "existing"),
+                     NULL, {rc = -434; goto done;});
+    }
 done:
     for (i=0; i<2; ++i) {
         if (tp[i])
@@ -426,7 +457,15 @@ int sdp_attr_test(void)
         rc = ice_candidate_test(pool);
 #if PJ_HAS_TCP
     if (rc == 0)
-        rc = ice_tcp_sdp_test(pool);
+        rc = ice_tcp_sdp_test(pool, 1, PJ_FALSE);
+#if PJ_ICE_MAX_COMP >= 2
+    if (rc == 0)
+        rc = ice_tcp_sdp_test(pool, 2, PJ_FALSE);
+#endif
+#if PJ_ICE_MAX_STUN >= 2
+    if (rc == 0)
+        rc = ice_tcp_sdp_test(pool, 1, PJ_TRUE);
+#endif
 #endif
     pj_pool_release(pool);
     return rc;
