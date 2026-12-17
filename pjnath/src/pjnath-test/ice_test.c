@@ -3936,6 +3936,7 @@ static pj_status_t vfull_run(struct vfull_test *t, pj_timer_heap_t *heap)
 /* Time only pair generation, not session creation or connectivity checks. */
 static int checklist_saturation_test(app_sess_t *app)
 {
+    enum { TIMED_TRIALS = 6 };
     unsigned nlocal = PJ_MIN(16, PJ_MIN(PJ_ICE_MAX_CHECKS, PJ_ICE_MAX_CAND));
     unsigned full = PJ_ICE_MAX_CHECKS / nlocal;
     unsigned extra = PJ_MAX(1, full / 4);
@@ -3966,16 +3967,30 @@ static int checklist_saturation_test(app_sess_t *app)
         remote[i].prio = i+1;
     }
 
-    for (trial=0; trial<6; ++trial) {
-        unsigned over = trial % 2, nremote = full + over * extra;
+    for (trial=0; trial<=TIMED_TRIALS; ++trial) {
+        pj_bool_t distinct = (trial == TIMED_TRIALS);
+        unsigned over = distinct || trial % 2;
+        unsigned nremote = full + over * extra;
+        char buf[24];
         pj_timestamp start, end;
         unsigned elapsed;
 
+        /* After timing, also overflow the table of pair foundations. */
+        if (distinct) {
+            for (i=0; i<nremote; ++i) {
+                pj_utoa(i, buf);
+                pj_strdup2(app->pool, &remote[i].foundation, buf);
+            }
+        }
         if (pj_ice_sess_create(&app->stun_cfg, "saturation",
                                PJ_ICE_SESS_ROLE_CONTROLLING, 1, &cb,
                                NULL, NULL, NULL, &ice))
             return rc;
         for (i=0; i<nlocal; ++i) {
+            if (distinct) {
+                fnd.ptr = buf;
+                fnd.slen = pj_utoa(i, buf);
+            }
             if (pj_sockaddr_set_port(&addr, (pj_uint16_t)(33000+i)) ||
                 pj_ice_sess_add_cand(ice, 1, WVP_TP_ID, PJ_ICE_CAND_TYPE_HOST,
                                      (pj_uint16_t)(65535-i), &fnd, &addr,
@@ -3993,12 +4008,24 @@ static int checklist_saturation_test(app_sess_t *app)
             goto done;
         }
         elapsed = pj_elapsed_usec(&start, &end);
-        best[over] = PJ_MIN(best[over], elapsed);
+        if (!distinct)
+            best[over] = PJ_MIN(best[over], elapsed);
         if (ice->clist.count != PJ_MIN(PJ_ICE_MAX_CHECKS, nlocal*nremote))
             goto done;
         for (i=0; i<ice->clist.count; ++i) {
-            if (ice->clist.checks[i].rcand->prio != nremote - i/nlocal)
+            const pj_ice_sess_check *c = &ice->clist.checks[i];
+            if (c->rcand->prio != nremote - i/nlocal)
                 goto done;
+            if (distinct) {
+                unsigned idx = c->foundation_idx;
+                pj_ansi_snprintf(buf, sizeof(buf), "%u|%u",
+                                 c->lcand->id, c->rcand->id);
+                if (idx >= ice->clist.foundation_cnt ||
+                    pj_strcmp2(&ice->clist.foundation[idx], buf))
+                {
+                    goto done;
+                }
+            }
         }
         pj_ice_sess_destroy(ice);
         ice = NULL;

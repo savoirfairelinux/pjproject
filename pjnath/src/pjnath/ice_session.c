@@ -2314,34 +2314,47 @@ static void on_tcp_connect_timeout(pj_ice_sess *ice)
 }
 
 
-/* Get foundation index of a check pair. This function can also be used for
- * adding a new foundation (combination of local & remote cands foundations)
- * to checklist.
- */
+/* Find or add the pair foundation before appending a check. */
 static int get_check_foundation_idx(pj_ice_sess *ice,
                                     const pj_ice_sess_cand *lcand,
-                                    const pj_ice_sess_cand *rcand,
-                                    pj_bool_t add_if_not_found)
+                                    const pj_ice_sess_cand *rcand)
 {
     pj_ice_sess_checklist *clist = &ice->clist;
-    char fnd_str[65];
+    char fnd_str[32 + 1 + 32 + 1];
+    pj_str_t fnd;
     unsigned i;
 
     pj_ansi_snprintf(fnd_str, sizeof(fnd_str), "%.*s|%.*s",
                      (int)lcand->foundation.slen, lcand->foundation.ptr,
                      (int)rcand->foundation.slen, rcand->foundation.ptr);
+    fnd = pj_str(fnd_str);
     for (i=0; i<clist->foundation_cnt; ++i) {
-        if (pj_strcmp2(&clist->foundation[i], fnd_str) == 0)
+        if (pj_strcmp(&clist->foundation[i], &fnd) == 0)
             return i;
     }
 
-    if (add_if_not_found && clist->foundation_cnt < PJ_ICE_MAX_CHECKS) {
-        pj_strdup2(ice->pool, &clist->foundation[i], fnd_str);
+    if (clist->foundation_cnt < PJ_ICE_MAX_CHECKS) {
+        clist->foundation[i].ptr = (char*)pj_pool_alloc(ice->pool,
+                                                        sizeof(fnd_str));
         ++clist->foundation_cnt;
-        return i;
+    } else {
+        /* Pruning or replacement left at least one slot unreferenced.
+         * Reuse its storage without renumbering the surviving checks.
+         */
+        pj_uint8_t used[(PJ_ICE_MAX_CHECKS+7)/8] = {0};
+        for (i=0; i<clist->count; ++i) {
+            unsigned idx = clist->checks[i].foundation_idx;
+            if (idx < PJ_ICE_MAX_CHECKS)
+                used[idx/8] |= 1u << (idx%8);
+        }
+        for (i=0; i<clist->foundation_cnt; ++i) {
+            if (!(used[i/8] & (1u << (i%8))))
+                break;
+        }
+        PJ_ASSERT_RETURN(i < clist->foundation_cnt, -1);
     }
-
-    return -1;
+    pj_strcpy(&clist->foundation[i], &fnd);
+    return i;
 }
 
 /* Find the first failed check, otherwise the last check in sort order.
@@ -2535,15 +2548,13 @@ static pj_status_t add_rcand_and_update_checklist(
             chk->state = PJ_ICE_SESS_CHECK_STATE_FROZEN;
             chk->tdata = NULL;
             chk->nominating = PJ_FALSE;
-            chk->foundation_idx = get_check_foundation_idx(ice, lcand, rcand,
-                                                           PJ_TRUE);
+            chk->foundation_idx = get_check_foundation_idx(ice, lcand, rcand);
 #if PJ_HAS_TCP
 	        chk->reconnect_count = 0;
 #endif
 
-            /* Check if foundation cannot be added (e.g: list is full) */
             if (chk->foundation_idx < 0)
-                continue;
+                return PJ_EBUG;
 
             /* Check if the check can be unfrozen */
             if (ice->is_trickling) {
