@@ -77,6 +77,8 @@ struct perm_probe
     unsigned   requests;
     unsigned   peers;
     unsigned   seen[40];
+    pj_bool_t  hold;
+    pj_stun_msg *held[96];
 };
 
 struct legacy_turn_test
@@ -140,6 +142,18 @@ static pj_status_t legacy_turn_send_pkt(pj_turn_session *sess,
             pj_stun_msg_decode(probe->pool, pkt, pkt_len, PJ_STUN_IS_DATAGRAM,
                                &msg, NULL, NULL) != PJ_SUCCESS)
             return PJ_EBUG;
+        if (probe->hold && (msg->hdr.type == PJ_STUN_CREATE_PERM_REQUEST ||
+                            msg->hdr.type == PJ_STUN_CHANNEL_BIND_REQUEST))
+        {
+            if (probe->requests >= PJ_ARRAY_SIZE(probe->held))
+                return PJ_ETOOMANY;
+            probe->held[probe->requests++] = msg;
+            for (i=0; i<msg->attr_count; ++i) {
+                if (msg->attr[i]->type == PJ_STUN_ATTR_XOR_PEER_ADDR)
+                    ++probe->peers;
+            }
+            return PJ_SUCCESS;
+        }
         if (msg->hdr.type == PJ_STUN_CREATE_PERM_REQUEST) {
             if (!pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_USERNAME, 0) ||
                 !pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_REALM, 0) ||
@@ -846,7 +860,6 @@ static int payload_send_test(pj_stun_config *stun_cfg,
             goto on_return;
         }
         pj_turn_sock_clear_permissions(sess->turn_sock);
-        ice_turn_cancel_relay_writes(sess->turn_sock);
         poll_events(stun_cfg, 100, PJ_FALSE);
     }
 
@@ -863,6 +876,78 @@ on_return:
     return rc;
 }
 
+static pj_status_t stale_nonce(struct legacy_turn_test *test, unsigned idx,
+                               char value)
+{
+    pj_stun_msg *msg;
+    char text[44];
+    pj_str_t nonce = {text, sizeof(text)};
+    pj_uint8_t buf[256];
+    pj_size_t size;
+    pj_status_t status;
+
+    pj_memset(text, value, sizeof(text));
+    status = pj_stun_msg_create_response(test->pool, test->probe->held[idx],
+                                         PJ_STUN_SC_STALE_NONCE, NULL, &msg);
+    if (status == PJ_SUCCESS)
+        status = pj_stun_msg_add_string_attr(test->pool, msg,
+                                             PJ_STUN_ATTR_NONCE, &nonce);
+    if (status == PJ_SUCCESS)
+        status = pj_stun_msg_encode(msg, buf, sizeof(buf), 0, NULL, &size);
+    if (status == PJ_SUCCESS)
+        status = pj_turn_session_on_rx_pkt(test->sess, buf, size, NULL);
+    return status;
+}
+
+static int permission_retry_test(pj_stun_config *cfg,
+                                 struct legacy_turn_test *test,
+                                 pj_sockaddr *peers, unsigned count)
+{
+    struct perm_probe *probe = test->probe;
+    unsigned initial, before, i;
+
+    pj_turn_session_clear_permissions(test->sess);
+    pj_bzero(probe, sizeof(*probe));
+    probe->pool = test->pool;
+    probe->hold = PJ_TRUE;
+    if (pj_turn_session_set_perm(test->sess, count, peers, 1))
+        return -620;
+    initial = probe->requests;
+    if (!initial || probe->peers != count ||
+        pj_turn_session_set_perm(test->sess, count, peers,
+                                 1 | PJ_TURN_PERM_IF_MISSING) ||
+        probe->requests != initial)
+        return -621;
+
+    /* Each original request gets the same, longer nonce. */
+    for (i=0; i<initial; ++i) {
+        if (stale_nonce(test, i, 'a'))
+            return -622;
+    }
+    if (probe->peers != 2 * count ||
+        (PJ_STUN_MAX_ATTR >= 8 && probe->requests <= 2 * initial))
+        return -623;
+
+    /* One branch has used one retry already; allow two more, not three. */
+    before = probe->requests;
+    for (i=0; i<3; ++i) {
+        if (stale_nonce(test, probe->requests-1, (char)('b'+i)))
+            return -624;
+    }
+    if (probe->requests != before + 2)
+        return -625;
+
+    if (pj_turn_session_bind_channel(test->sess, peers,
+                                     pj_sockaddr_get_len(peers)))
+        return -626;
+    before = probe->requests;
+    pj_turn_session_clear_permissions(test->sess);
+    if (stale_nonce(test, initial, 'x') || stale_nonce(test, before-1, 'y'))
+        return -627;
+    poll_events(cfg, cfg->rto_msec + 100, PJ_FALSE);
+    return probe->requests == before ? 0 : -628;
+}
+
 static int permission_test(pj_stun_config *cfg, struct legacy_turn_test *test,
                            pj_pool_t *pool)
 {
@@ -871,6 +956,7 @@ static int permission_test(pj_stun_config *cfg, struct legacy_turn_test *test,
     pj_sockaddr *peers = (pj_sockaddr*)pj_pool_calloc(pool, 2 * count,
                                                       sizeof(*peers));
     pj_str_t software;
+    int rc;
 
     for (i=0; i<count; ++i) {
         pj_sockaddr_init(pj_AF_INET(), &peers[i], NULL, 1234);
@@ -888,6 +974,9 @@ static int permission_test(pj_stun_config *cfg, struct legacy_turn_test *test,
         probe->peers != count)
         return -612;
     poll_events(cfg, 100, PJ_FALSE);
+    if (pj_turn_session_set_perm(test->sess, count, peers,
+                                 PJ_TURN_PERM_IF_MISSING))
+        return -618;
     software.slen = PJ_STUN_MAX_PKT_LEN;
     software.ptr = (char*)pj_pool_alloc(pool, software.slen);
     pj_memset(software.ptr, 's', software.slen);
@@ -928,8 +1017,11 @@ static int permission_test(pj_stun_config *cfg, struct legacy_turn_test *test,
         test->probe = probe;
     }
 #endif
+    rc = permission_retry_test(cfg, test, peers, count);
     test->probe = NULL;
     pj_turn_session_clear_permissions(test->sess);
+    if (rc)
+        return rc;
     return pj_turn_session_set_software_name(test->sess, &cfg->software_name);
 }
 
@@ -1074,6 +1166,47 @@ static int legacy_callback_test(pj_stun_config *stun_cfg)
         goto on_return;
     }
 
+    /* A reused allocation may still receive ChannelData before the next
+     * nomination, but only after the peer is authorized for the new call.
+     */
+    {
+        pj_turn_channel_data channel;
+        channel.length = 0;
+        if (pj_turn_session_bind_channel(test.sess, &peer_addr,
+                                         pj_sockaddr_get_len(&peer_addr)))
+        {
+            rc = -630;
+            goto on_return;
+        }
+        pj_gettimeofday(&deadline);
+        deadline.sec += 5;
+        do {
+            pj_time_val now;
+            poll_events(stun_cfg, 10, PJ_FALSE);
+            channel.ch_number = pj_htons((pj_uint16_t)
+                                         server->turn_alloc[0].chnum[0]);
+            if (channel.ch_number &&
+                !pj_turn_session_on_rx_pkt(test.sess, &channel,
+                                           sizeof(channel), NULL))
+                break;
+            pj_gettimeofday(&now);
+            if (PJ_TIME_VAL_GTE(now, deadline)) {
+                rc = -631;
+                goto on_return;
+            }
+        } while (1);
+        pj_turn_session_clear_permissions(test.sess);
+        if (pj_turn_session_on_rx_pkt(test.sess, &channel,
+                                      sizeof(channel), NULL) != PJ_ENOTFOUND ||
+            pj_turn_session_set_perm(test.sess, 1, &peer_addr, 0) ||
+            pj_turn_session_on_rx_pkt(test.sess, &channel,
+                                      sizeof(channel), NULL))
+        {
+            rc = -632;
+            goto on_return;
+        }
+        poll_events(stun_cfg, 100, PJ_FALSE);
+    }
     rc = permission_test(stun_cfg, &test, pool);
     test.probe = NULL;
     if (rc != 0)

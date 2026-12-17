@@ -136,6 +136,9 @@ typedef enum {
     TURN_SEND_CONTROL
 } turn_send_type;
 
+static unsigned cancel_queued_writes(pj_turn_sock *sock,
+                                     pj_bool_t permissions_only);
+
 
 /*
  * Callback prototypes.
@@ -712,6 +715,7 @@ PJ_DEF(void) pj_turn_sock_clear_permissions(pj_turn_sock *turn_sock)
     pj_grp_lock_acquire(turn_sock->grp_lock);
     if (turn_sock->sess)
         pj_turn_session_clear_permissions(turn_sock->sess);
+    cancel_queued_writes(turn_sock, PJ_TRUE);
     pj_grp_lock_release(turn_sock->grp_lock);
 }
 
@@ -1150,10 +1154,11 @@ static void release_write(pj_turn_sock *sock, relay_write *write)
     }
 }
 
-void ice_turn_cancel_relay_writes(pj_turn_sock *sock)
+static unsigned cancel_queued_writes(pj_turn_sock *sock,
+                                     pj_bool_t permissions_only)
 {
-    unsigned i, cancelled = 0;
-    pj_grp_lock_acquire(sock->grp_lock);
+    unsigned cancelled = 0;
+
     /* Only the stream head is backend-owned. Drop queued peer packets,
      * but preserve the allocation's own transactions (e.g. Refresh).
      */
@@ -1167,8 +1172,9 @@ void ice_turn_cancel_relay_writes(pj_turn_sock *sock)
                 pj_memcpy(&type, write->packet, sizeof(type));
                 type = pj_ntohs(type);
             }
-            if (write->internal && type != PJ_STUN_CREATE_PERM_REQUEST &&
-                type != PJ_STUN_CHANNEL_BIND_REQUEST)
+            if ((write->internal && type != PJ_STUN_CREATE_PERM_REQUEST &&
+                 type != PJ_STUN_CHANNEL_BIND_REQUEST) ||
+                (!write->internal && permissions_only))
             {
                 link = &write->next;
             } else {
@@ -1179,6 +1185,14 @@ void ice_turn_cancel_relay_writes(pj_turn_sock *sock)
             }
         }
     }
+    return cancelled;
+}
+
+void ice_turn_cancel_relay_writes(pj_turn_sock *sock)
+{
+    unsigned i, cancelled;
+    pj_grp_lock_acquire(sock->grp_lock);
+    cancelled = cancel_queued_writes(sock, PJ_FALSE);
     for (i=0; i<PJ_ARRAY_SIZE(sock->relay_writes); ++i) {
         relay_write *write = &sock->relay_writes[i];
         if (write->pending && write->app_data) {
