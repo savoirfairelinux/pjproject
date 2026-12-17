@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "809b6ce2_70b78a02",
+        "filename": "pjnath/src/pjnath-test/ice_test.c",
+        "patchSetId": 2
+      },
+      "lineNbr": 2627,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T15:46:50Z",
+      "side": 1,
+      "message": "[warning] Line 2627: 🟡 The loop permits completion up to `PJ_ICE_TCP_CONNECTION_TIMEOUT + 5000`, and the final assertion has no upper-bound check. That broad window can accept expirations spread across multiple connect intervals, so it does not enforce the stated single-interval guarantee. Assert that `elapsed` is no greater than the timeout plus an explicit, suitably small scheduling slack.",
+      "revId": "25d918a4ce4f9a6e9898ba6ca46975d012a11dd4",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
