@@ -15,6 +15,19 @@
 
 PJSIP is a free and open source multimedia communication library written in C with high level API in C, C++, Java, C#, and Python languages. It implements standard based protocols such as SIP, SDP, RTP, STUN, TURN, and ICE. It combines signaling protocol (SIP) with rich multimedia framework and NAT traversal functionality into high level API that is portable and suitable for almost any type of systems ranging from desktops, embedded systems, to mobile handsets.
 
+## SFL fork ABI
+
+This fork changes public structure layouts and is **not binary compatible**
+with upstream PJPROJECT 2.18 or earlier builds of this fork. GNU Make and
+CMake use ABI `21801` for versioned shared libraries (e.g. `libpj.so.21801`).
+On Android and other platforms without versioned SONAMEs, CMake puts the
+ABI in the shared library name (e.g. `libpj-21801.so`). Use the exported
+CMake targets or pkg-config flags to pick up the correct names.
+Use a clean build and a separate install prefix. Rebuild all PJPROJECT
+libraries and all consumers, including static users and language bindings,
+with the matching headers and `config_site.h`. Do not symlink the old
+SONAME to the new libraries.
+
 ## Getting PJSIP
 
 - Main repository: https://github.com/pjsip/pjproject

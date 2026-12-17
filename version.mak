@@ -14,4 +14,5 @@ ifneq ($(PJ_VERSION_SUFFIX),)
 export PJ_VERSION := $(PJ_VERSION)$(PJ_VERSION_SUFFIX)
 endif
 
-export PJ_SONAME_VERSION ?= $(PJ_VERSION_MAJOR)
+# SFL ABI 1 for 2.18; also read by CMakeLists.txt.
+export PJ_SONAME_VERSION ?= 21801

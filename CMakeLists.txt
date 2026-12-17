@@ -16,6 +16,8 @@ foreach(_line IN LISTS _version_lines)
   elseif(_line MATCHES "^export PJ_VERSION_SUFFIX[ \t]*:=[ \t]*([^ \t]+)")
     # e.g. -dev, for the pkg-config Version, as make
     set(PJ_VERSION_SUFFIX "${CMAKE_MATCH_1}")
+  elseif(_line MATCHES "^export PJ_SONAME_VERSION[ \t]*\\?=[ \t]*([0-9]+)")
+    set(PJ_SONAME_VERSION "${CMAKE_MATCH_1}")
   endif()
 endforeach()
 # CMake VERSION field only accepts numeric components
@@ -295,9 +297,8 @@ cmake_dependent_option(PJ_BUILD_SWIG_CSHARP
   "PJ_BUILD_PJSUA2" OFF
 )
 # The bindings' native library has to hold the pjproject libraries: iOS apps
-# link it statically (DllImport("__Internal")), and Android, which does not
-# version library names, would name pjproject's shared pjsua2 library
-# libpjsua2.so, as the bindings' own (C# and Java)
+# link it statically (DllImport("__Internal")), and the Android bindings
+# package their own libpjsua2.so without separate pjproject libraries.
 if((IOS OR ANDROID) AND (PJ_BUILD_SWIG_CSHARP OR PJ_BUILD_SWIG_JAVA)
    AND BUILD_SHARED_LIBS)
   message(FATAL_ERROR
@@ -735,16 +736,31 @@ foreach(target IN LISTS install_targets)
   else()
     add_library(Pj::${target} ALIAS ${target})
   endif()
+
+  # Keep both the SONAME and the installed library distinct from upstream.
+  if(_type STREQUAL "SHARED_LIBRARY")
+    if(ANDROID OR CMAKE_PLATFORM_NO_VERSIONED_SONAME OR WIN32 OR CYGWIN)
+      # These platforms don't version filenames. The pkg-config generator
+      # also reads OUTPUT_NAME for the corresponding -l flags.
+      get_target_property(_pj_name ${target} OUTPUT_NAME)
+      if(NOT _pj_name)
+        set(_pj_name "${target}")
+      endif()
+      set_target_properties(${target} PROPERTIES
+        OUTPUT_NAME "${_pj_name}-${PJ_SONAME_VERSION}"
+      )
+      unset(_pj_name)
+    else()
+      set_target_properties(${target} PROPERTIES
+        VERSION ${PJ_SONAME_VERSION}
+        SOVERSION ${PJ_SONAME_VERSION}
+      )
+    endif()
+  else()
+    set_target_properties(${target} PROPERTIES VERSION ${PROJECT_VERSION})
+  endif()
 endforeach()
 unset(_type)
-
-# set `VERSION` and `SO_VERSION`
-foreach(target IN LISTS install_targets)
-  set_target_properties(${target} PROPERTIES
-    VERSION ${PROJECT_VERSION}
-    SOVERSION ${PROJECT_VERSION_MAJOR}
-  )
-endforeach()
 
 # lib<name> on MSVC too (libpj.lib, libpj.dll), as on every other platform
 if(MSVC)
