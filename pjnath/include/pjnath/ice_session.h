@@ -527,10 +527,11 @@ struct pj_ice_sess_checklist
      */
     unsigned                 count;
 
-    /**
-     * Array of candidate pairs (checks).
-     */
-    pj_ice_sess_check        checks[PJ_ICE_MAX_CHECKS];
+    /** Number of allocated slots, bounded by PJ_ICE_MAX_CHECKS. */
+    unsigned                 capacity;
+
+    /** Candidate pairs. Entries can move when pairs are added or sorted. */
+    pj_ice_sess_check       *checks;
 
     /**
      * Number of foundations.
@@ -540,7 +541,7 @@ struct pj_ice_sess_checklist
     /**
      * Array of foundations, check foundation index refers to this array.
      */
-    pj_str_t                 foundation[PJ_ICE_MAX_CHECKS * 2];
+    pj_str_t                *foundation;
 
     /**
      * A timer used to perform periodic check for this checklist.

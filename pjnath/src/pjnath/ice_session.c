@@ -2314,6 +2314,38 @@ static void on_tcp_connect_timeout(pj_ice_sess *ice)
 }
 
 
+/* Grow only when about to append. The component pointers refer to the
+ * valid list; transaction tokens use checklist indices, not entry pointers.
+ */
+static pj_ice_sess_check *next_check(pj_ice_sess *ice,
+                                    pj_ice_sess_checklist *list)
+{
+    if (list->count == list->capacity) {
+        pj_ice_sess_check *old = list->checks;
+        unsigned capacity = list->capacity ? list->capacity * 4 : 16;
+        unsigned i;
+
+        pj_assert(list->count < PJ_ICE_MAX_CHECKS);
+        if (capacity > PJ_ICE_MAX_CHECKS)
+            capacity = PJ_ICE_MAX_CHECKS;
+        list->checks = pj_pool_calloc(ice->pool, capacity, sizeof(*old));
+        list->capacity = capacity;
+        if (old)
+            pj_memcpy(list->checks, old, list->count * sizeof(*old));
+        if (old && list == &ice->valid_list) {
+            for (i=0; i<ice->comp_cnt; ++i) {
+                pj_ice_sess_comp *comp = &ice->comp[i];
+                if (comp->valid_check)
+                    comp->valid_check = list->checks + (comp->valid_check-old);
+                if (comp->nominated_check)
+                    comp->nominated_check = list->checks +
+                                             (comp->nominated_check-old);
+            }
+        }
+    }
+    return &list->checks[list->count];
+}
+
 /* Find or add the pair foundation before appending a check. */
 static int get_check_foundation_idx(pj_ice_sess *ice,
                                     const pj_ice_sess_cand *lcand,
@@ -2334,6 +2366,9 @@ static int get_check_foundation_idx(pj_ice_sess *ice,
     }
 
     if (clist->foundation_cnt < PJ_ICE_MAX_CHECKS) {
+        if (!clist->foundation)
+            clist->foundation = pj_pool_calloc(ice->pool, PJ_ICE_MAX_CHECKS,
+                                               sizeof(pj_str_t));
         clist->foundation[i].ptr = (char*)pj_pool_alloc(ice->pool,
                                                         sizeof(fnd_str));
         ++clist->foundation_cnt;
@@ -2540,7 +2575,7 @@ static pj_status_t add_rcand_and_update_checklist(
 
 
             /* Add the pair */
-            chk = &clist->checks[clist->count];
+            chk = next_check(ice, clist);
             chk->lcand = lcand;
             chk->rcand = rcand;
             chk->prio = prio;
@@ -3949,7 +3984,8 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
             pj_grp_lock_release(ice->grp_lock);
             return;
         }
-        new_check = &ice->valid_list.checks[ice->valid_list.count++];
+        new_check = next_check(ice, &ice->valid_list);
+        ++ice->valid_list.count;
         new_check->lcand = lcand;
         new_check->rcand = check->rcand;
         new_check->prio = CALC_CHECK_PRIO(ice, lcand, check->rcand);
@@ -4483,7 +4519,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
     /* Note: only do this if we don't have too many checks in checklist */
     else if (ice->clist.count < PJ_ICE_MAX_CHECKS) {
 
-        pj_ice_sess_check *c = &ice->clist.checks[ice->clist.count];
+        pj_ice_sess_check *c = next_check(ice, &ice->clist);
         unsigned check_id = ice->clist.count;
 
         c->lcand = lcand;
