@@ -364,22 +364,29 @@ static pj_bool_t ioqueue_dispatch_write_event( pj_ioqueue_t *ioqueue,
         } else if (write_op->op == PJ_IOQUEUE_OP_SEND_TO) {
             int retry = 2;
             while (--retry >= 0) {
-                send_rc = pj_sock_sendto(h->fd, 
-                                         write_op->buf+write_op->written,
-                                         &sent, write_op->flags,
-                                         &write_op->rmt_addr, 
-                                         write_op->rmt_addrlen);
+                const char *buf = write_op->buf + write_op->written;
+                if (write_op->rmt_addrlen) {
+                    send_rc = pj_sock_sendto(h->fd, buf, &sent,
+                                             write_op->flags,
+                                             &write_op->rmt_addr,
+                                             write_op->rmt_addrlen);
+                } else {
+                    send_rc = pj_sock_send(h->fd, buf, &sent, write_op->flags);
+                }
 #if defined(PJ_IPHONE_OS_HAS_MULTITASKING_SUPPORT) && \
             PJ_IPHONE_OS_HAS_MULTITASKING_SUPPORT!=0
                 /* Special treatment for dead UDP sockets here, see ticket #1107 */
-                if (send_rc==PJ_STATUS_FROM_OS(EPIPE) && !IS_CLOSING(h) &&
-                    h->fd_type==pj_SOCK_DGRAM())
+                if (retry && send_rc == PJ_STATUS_FROM_OS(EPIPE) &&
+                    !IS_CLOSING(h) && h->fd_type == pj_SOCK_DGRAM())
                 {
                     PJ_PERROR(4,(THIS_FILE, send_rc,
                                  "Send error for socket %ld, retrying",
                                  h->fd));
                     send_rc = replace_udp_sock(h);
-                    continue;
+                    if (send_rc == PJ_SUCCESS) {
+                        sent = write_op->size - write_op->written;
+                        continue;
+                    }
                 }
 #endif
                 break;
@@ -1302,7 +1309,13 @@ PJ_DEF(pj_status_t) pj_ioqueue_sendto( pj_ioqueue_key_t *key,
     PJ_ASSERT_RETURN(key && op_key && data && length, PJ_EINVAL);
     PJ_CHECK_STACK();
 
-#if defined(PJ_IPHONE_OS_HAS_MULTITASKING_SUPPORT) && \
+    /* Keep connected sends on the SEND_TO path for iOS UDP recovery. */
+    if (!addr)
+        addrlen = 0;
+    else if (addrlen < (int)sizeof(pj_addr_hdr))
+        return PJ_EINVAL;
+
+#if PJ_IOQUEUE_FAST_TRACK && defined(PJ_IPHONE_OS_HAS_MULTITASKING_SUPPORT) && \
             PJ_IPHONE_OS_HAS_MULTITASKING_SUPPORT!=0
 retry_on_restart:
 #else
@@ -1335,7 +1348,11 @@ retry_on_restart:
          * See if data can be sent immediately.
          */
         sent = *length;
-        status = pj_sock_sendto(key->fd, data, &sent, flags, addr, addrlen);
+        if (addr)
+            status = pj_sock_sendto(key->fd, data, &sent, flags,
+                                    addr, addrlen);
+        else
+            status = pj_sock_send(key->fd, data, &sent, flags);
         if (status == PJ_SUCCESS) {
             /* Success! */
             *length = sent;
@@ -1373,13 +1390,23 @@ retry_on_restart:
     PJ_UNUSED_ARG(sent);
 #endif
 
-    /*
-     * Check that address storage can hold the address parameter.
-     */
-    PJ_ASSERT_RETURN((((pj_sockaddr*)addr)->addr.sa_family == pj_AF_INET() &&
-                      addrlen <= (int)sizeof(pj_sockaddr_in)) ||
-                     (((pj_sockaddr*)addr)->addr.sa_family == pj_AF_INET6() &&
-                      addrlen <= (int)sizeof(pj_sockaddr_in6)), PJ_EBUG);
+    if (addr) {
+        const pj_addr_hdr *hdr = (const pj_addr_hdr*)addr;
+        int len;
+
+        if (addrlen > (int)sizeof(pj_sockaddr))
+            return PJ_EINVAL;
+        if (hdr->sa_family == pj_AF_INET())
+            len = sizeof(pj_sockaddr_in);
+        else if (hdr->sa_family == pj_AF_INET6())
+            len = sizeof(pj_sockaddr_in6);
+        else
+            return PJ_EINVAL;
+        /* An IPv4 address may be passed in a full pj_sockaddr union. */
+        if (addrlen < len)
+            return PJ_EINVAL;
+        addrlen = len;
+    }
 
     /*
      * Schedule asynchronous send.
@@ -1434,7 +1461,8 @@ retry_on_restart:
     write_op->size = *length;
     write_op->written = 0;
     write_op->flags = flags;
-    pj_memcpy(&write_op->rmt_addr, addr, addrlen);
+    if (addr)
+        pj_memcpy(&write_op->rmt_addr, addr, addrlen);
     write_op->rmt_addrlen = addrlen;
 
     pj_list_insert_before(&key->write_list, write_op);
