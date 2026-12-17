@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "e003bd41_3a5f0213",
+        "filename": "pjnath/src/pjnath/stun_sock.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 823,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:42:35Z",
+      "side": 1,
+      "message": "[warning] Line 823: 🟡 `ice_tcp_cancel_writes()` is called only with `\u0026sock-\u003esend_key`, so a pending `pj_stun_sock_sendto()` using its documented caller-supplied `send_key` is discarded without an `on_data_sent` completion when this peer closes. Preserve/return the queued application key from cancellation and report `-PJ_ECANCELLED` with that key (mapping only the internal default key to `NULL`) so async callers can retire their operation.",
+      "revId": "bd90da420f98c772551f38d3486156922d8ef2d1",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
