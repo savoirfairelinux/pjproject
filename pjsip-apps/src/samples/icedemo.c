@@ -337,7 +337,7 @@ static pj_status_t icedemo_init(void)
         icedemo.ice_cfg.stun.max_host_cands = icedemo.opt.max_host;
 
     /* Nomination strategy */
-    if (icedemo.opt.regular)
+    if (icedemo.opt.regular || icedemo.opt.ice_tcp)
         icedemo.ice_cfg.opt.aggressive = PJ_FALSE;
     else
         icedemo.ice_cfg.opt.aggressive = PJ_TRUE;
@@ -588,9 +588,11 @@ static int encode_session(char buffer[], unsigned maxlen)
         /* Write the default address */
         if (comp==0) {
             /* For component 1, default address is in m= and c= lines */
-            PRINT("m=audio %d RTP/AVP 0\n"
+            PRINT("m=audio %d %s 0\n"
                   "c=IN IP4 %s\n",
+                  cand[0].transport == PJ_CAND_TCP_ACTIVE ? 9 :
                   (int)pj_sockaddr_get_port(&cand[0].addr),
+                  cand[0].transport == PJ_CAND_UDP ? "RTP/AVP" : "TCP/RTP/AVP",
                   pj_sockaddr_print(&cand[0].addr, ipaddr,
                                     sizeof(ipaddr), 0));
         } else if (comp==1) {
@@ -615,7 +617,9 @@ static int encode_session(char buffer[], unsigned maxlen)
              */
             PRINT("a=setup:%s\n", cand[0].transport == PJ_CAND_TCP_ACTIVE ?
                                   "active" : "passive");
-            PRINT("a=connection:new\n");
+            PRINT("a=connection:%s\n",
+                  pj_ice_strans_get_state(icedemo.icest) ==
+                  PJ_ICE_STRANS_STATE_RUNNING ? "existing" : "new");
         }
 
         /* Enumerate all candidates for this component */
@@ -770,7 +774,7 @@ static void icedemo_input_remote(void)
                     break;
                 }
 
-                cnt = sscanf(line+2, "%31s %31s RTP/", media, portstr);
+                cnt = sscanf(line+2, "%31s %31s", media, portstr);
                 if (cnt != 2) {
                     PJ_LOG(1,(THIS_FILE, "Error parsing media line"));
                     goto on_error;
@@ -1147,7 +1151,7 @@ static void icedemo_usage()
 #if PJ_HAS_TCP
     puts(" --ice-tcp, -C             Gather TCP candidates (including relays)");
 #endif
-    puts(" --regular, -R             Use regular nomination (default aggressive)");
+    puts(" --regular, -R             Use regular nomination (always for TCP)");
     puts(" --log-file, -L FILE       Save output to log FILE");
     puts(" --help, -h                Display this screen.");
     puts("");
