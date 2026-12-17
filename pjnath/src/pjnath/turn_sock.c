@@ -616,6 +616,12 @@ PJ_DEF(pj_status_t) pj_turn_sock_alloc(pj_turn_sock *turn_sock,
     PJ_ASSERT_RETURN(turn_sock && domain, PJ_EINVAL);
     PJ_ASSERT_RETURN(turn_sock->sess, PJ_EINVALIDOP);
 
+    if (param && param->peer_conn_type == PJ_TURN_TP_TCP &&
+        turn_sock->conn_type != PJ_TURN_TP_TCP)
+    {
+        return PJ_ENOTSUP;
+    }
+
     pj_grp_lock_acquire(turn_sock->grp_lock);
 
     /* Copy alloc param. We will call session_alloc() only after the

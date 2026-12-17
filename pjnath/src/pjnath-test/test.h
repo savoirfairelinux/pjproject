@@ -68,6 +68,7 @@ int stun_sock_test(void);
 int turn_sock_test(void*);
 int ice_test(void*);
 int ice_send_queue_test(void);
+int ice_turn_transport_test(void);
 int ice_conc_test(void);
 int trickle_ice_test(void);
 int ice_wait_valid_pair_test(void);

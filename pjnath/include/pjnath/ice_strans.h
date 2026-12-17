@@ -390,7 +390,9 @@ typedef struct pj_ice_strans_turn_cfg
     pj_uint16_t          port;
 
     /**
-     * Type of connection to the TURN server.
+     * Type of connection to the TURN server. This does not select the
+     * relay protocol. Set alloc_param.peer_conn_type separately to
+     * PJ_TURN_TP_TCP to request a TCP allocation over a TCP connection.
      *
      * Default is PJ_TURN_TP_UDP.
      */

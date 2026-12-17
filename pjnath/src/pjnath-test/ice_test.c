@@ -420,6 +420,72 @@ static void destroy_sess(struct test_sess *sess, unsigned wait_msec)
     pj_pool_safe_release(&sess->pool);
 }
 
+#if PJ_HAS_TCP
+static int relay_transport_test(pj_stun_config *stun_cfg, pj_bool_t tcp)
+{
+    test_server *server = NULL;
+    struct ice_ept ept;
+    pj_ice_strans_cfg cfg;
+    pj_ice_strans_cb cb;
+    pj_ice_sess_cand relay;
+    unsigned i, count = 1;
+    int rc = 0;
+
+    if (create_test_server(stun_cfg, CREATE_TURN_SERVER | SERVER_IPV4 |
+                           TURN_TCP, SRV_DOMAIN, &server))
+        return -20;
+    server->turn_respond_allocate = server->turn_respond_refresh = PJ_TRUE;
+    pj_bzero(&ept, sizeof(ept));
+    ept.cfg.enable_turn = YES;
+    ept.result.init_status = PJ_EPENDING;
+    pj_ice_strans_cfg_default(&cfg);
+    cfg.stun_cfg = *stun_cfg;
+    set_stun_turn_cfg(&ept, &cfg, "127.0.0.1", 0,
+                      server->turn_server_port, PJ_FALSE);
+    cfg.turn_tp[0].conn_type = PJ_TURN_TP_TCP;
+    if (tcp)
+        cfg.turn_tp[0].alloc_param.peer_conn_type = PJ_TURN_TP_TCP;
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_ice_complete = &ice_on_ice_complete;
+    if (pj_ice_strans_create("relay", &cfg, 1, &ept, &cb, &ept.ice)) {
+        rc = -21; goto done;
+    }
+    for (i=0; i<250 && ept.result.init_status == PJ_EPENDING; ++i)
+        poll_events(stun_cfg, 20, PJ_FALSE);
+    if (ept.result.init_status ||
+        pj_ice_strans_init_ice(ept.ice, PJ_ICE_SESS_ROLE_CONTROLLED,
+                               NULL, NULL) ||
+        pj_ice_strans_enum_cands(ept.ice, 1, &count, &relay) || count != 1 ||
+        relay.type != PJ_ICE_CAND_TYPE_RELAYED ||
+        relay.transport != (tcp ? PJ_CAND_TCP_PASSIVE : PJ_CAND_UDP))
+    {
+        rc = -22;
+    }
+done:
+    if (ept.ice)
+        pj_ice_strans_destroy(ept.ice);
+    for (i=0; i<100 && !server->turn_stat.rx_refresh_cnt; ++i)
+        poll_events(stun_cfg, 20, PJ_FALSE);
+    destroy_test_server(server);
+    return rc;
+}
+
+int ice_turn_transport_test(void)
+{
+    app_sess_t app;
+    int rc;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -10;
+    rc = relay_transport_test(&app.stun_cfg, PJ_FALSE);
+    if (!rc)
+        rc = relay_transport_test(&app.stun_cfg, PJ_TRUE);
+    destroy_stun_config(&app);
+    return rc;
+}
+
+#endif
+
 #if !PJ_IOQUEUE_FAST_TRACK
 struct send_queue_test
 {

@@ -456,19 +456,14 @@ static pj_status_t add_update_turn(pj_ice_strans *ice_st,
         cand->transport_id = tp_id;
         cand->comp_id = (pj_uint8_t) comp->comp_id;
         new_cand = PJ_TRUE;
-        cand->transport = turn_cfg->conn_type == PJ_TURN_TP_UDP ?
-                                PJ_CAND_UDP :
-                                PJ_CAND_TCP_PASSIVE;
+        cand->transport = turn_cfg->alloc_param.peer_conn_type == PJ_TURN_TP_TCP
+                          ? PJ_CAND_TCP_PASSIVE : PJ_CAND_UDP;
     }
 
     /* Allocate and initialize TURN socket data */
     data = PJ_POOL_ZALLOC_T(ice_st->pool, sock_user_data);
     data->comp = comp;
     data->transport_id = cand->transport_id;
-
-    if (turn_cfg->conn_type == PJ_TURN_TP_TCP) {
-	turn_cfg->alloc_param.peer_conn_type = PJ_TURN_TP_TCP;
-    }
 
     /* Create the TURN transport */
     status = pj_turn_sock_create(&ice_st->cfg.stun_cfg, turn_cfg->af,
