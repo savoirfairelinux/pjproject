@@ -705,6 +705,15 @@ PJ_DEF(pj_status_t) pj_turn_sock_set_perm( pj_turn_sock *turn_sock,
     return pj_turn_session_set_perm(turn_sock->sess, addr_cnt, addr, options);
 }
 
+PJ_DEF(void) pj_turn_sock_clear_permissions(pj_turn_sock *turn_sock)
+{
+    PJ_ASSERT_ON_FAIL(turn_sock, return);
+    pj_grp_lock_acquire(turn_sock->grp_lock);
+    if (turn_sock->sess)
+        pj_turn_session_clear_permissions(turn_sock->sess);
+    pj_grp_lock_release(turn_sock->grp_lock);
+}
+
 /*
  * Send packet.
  */
@@ -2310,7 +2319,6 @@ static void dataconn_start(tcp_data_conn_t *conn)
     pj_activesock_cfg asock_cfg;
     pj_activesock_cb asock_cb;
     pj_sockaddr bound_addr, *cfg_bind_addr;
-    pj_uint16_t max_bind_retry;
     char addrtxt[PJ_INET6_ADDRSTRLEN+8];
     pj_status_t status;
 
@@ -2321,23 +2329,16 @@ static void dataconn_start(tcp_data_conn_t *conn)
     if (status != PJ_SUCCESS)
         goto on_return;
 
-    /* Bind socket */
+    /* RFC 6062 needs a distinct source port for each data connection. */
     cfg_bind_addr = &turn_sock->setting.bound_addr;
-    max_bind_retry = MAX_BIND_RETRY;
-    if (turn_sock->setting.port_range &&
-        turn_sock->setting.port_range < max_bind_retry)
-    {
-        max_bind_retry = turn_sock->setting.port_range;
-    }
     pj_sockaddr_init(turn_sock->af, &bound_addr, NULL, 0);
     if (cfg_bind_addr->addr.sa_family == pj_AF_INET() ||
         cfg_bind_addr->addr.sa_family == pj_AF_INET6())
     {
         pj_sockaddr_cp(&bound_addr, cfg_bind_addr);
+        pj_sockaddr_set_port(&bound_addr, 0);
     }
-    status = pj_sock_bind_random(sock, &bound_addr,
-                                 turn_sock->setting.port_range,
-                                 max_bind_retry);
+    status = pj_sock_bind(sock, &bound_addr, pj_sockaddr_get_len(&bound_addr));
     if (status != PJ_SUCCESS)
         goto on_return;
 
@@ -2522,7 +2523,7 @@ PJ_DEF(pj_bool_t) pj_turn_sock_has_dataconn(pj_turn_sock *turn_sock,
     pj_grp_lock_acquire(turn_sock->grp_lock);
     for (i=0; i < PJ_TURN_MAX_TCP_CONN_CNT; ++i) {
         tcp_data_conn_t *conn = turn_sock->data_conn[i];
-        if (conn && conn->state != DATACONN_STATE_CONNECTING &&
+        if (conn && conn->state == DATACONN_STATE_READY &&
             pj_sockaddr_cmp(&conn->peer_addr, peer) == 0)
         {
             found = PJ_TRUE;

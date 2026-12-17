@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -371,6 +371,8 @@ typedef struct pj_turn_sock_cfg
      * address is zero, socket will be bound to INADDR_ANY. If the address
      * is non-zero, socket will be bound to this address only. If the port is
      * set to zero, the socket will bind at any port (chosen by the OS).
+     * RFC 6062 data connections use the same interface but always bind
+     * to an OS-assigned port separate from the control connection.
      */
     pj_sockaddr bound_addr;
 
@@ -605,7 +607,8 @@ PJ_DECL(pj_status_t) pj_turn_sock_alloc(pj_turn_sock *turn_sock,
  * Create or renew permission in the TURN server for the specified peer IP
  * addresses. Application must install permission for a particular (peer)
  * IP address before it sends any data to that IP address, or otherwise
- * the TURN server will drop the data.
+ * the TURN server will drop the data. Duplicate IP addresses are ignored
+ * within a call. Large sets are split across multiple requests.
  *
  * @param turn_sock     The TURN transport instance.
  * @param addr_cnt      Number of IP addresses.
@@ -623,6 +626,15 @@ PJ_DECL(pj_status_t) pj_turn_sock_set_perm(pj_turn_sock *turn_sock,
                                            unsigned addr_cnt,
                                            const pj_sockaddr addr[],
                                            unsigned options);
+
+/**
+ * Forget peer permissions and stop refreshing them and their channel
+ * bindings, without releasing the allocation. Existing server-side
+ * permissions and bindings expire normally.
+ *
+ * @param turn_sock     The TURN transport instance.
+ */
+PJ_DECL(void) pj_turn_sock_clear_permissions(pj_turn_sock *turn_sock);
 
 /**
  * Send a data to the specified peer address via the TURN relay. This 
@@ -756,12 +768,12 @@ PJ_DECL(pj_status_t) pj_turn_sock_sendto3(pj_turn_sock *turn_sock,
                                           pj_bool_t app_data);
 
 /**
- *  Check if peer is a dataconn
+ * Check whether a TCP data connection to this peer is ready for sending.
  *
  * @param turn_sock    The turn sock
  * @param peer         The peer addr to check
  *
- * @return true if dataconn else false
+ * @return PJ_TRUE only after ConnectionBind has succeeded.
  */
 PJ_DECL(pj_bool_t) pj_turn_sock_has_dataconn(pj_turn_sock *turn_sock,
 					     const pj_sockaddr_t *peer);

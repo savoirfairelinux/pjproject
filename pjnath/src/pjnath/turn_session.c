@@ -67,6 +67,7 @@ struct ch_t
      * for this channel.
      */
     pj_bool_t       bound;
+    pj_bool_t       active;
 
     /* The peer IP address and port */
     pj_sockaddr     addr;
@@ -84,11 +85,11 @@ struct perm_t
     /* Cache of hash value to speed-up lookup */
     pj_uint32_t     hval;
 
-    /* The permission IP address. The port number MUST be zero */
+    /* Only the IP bytes are used as the key. */
     pj_sockaddr     addr;
-
-    /* Number of peers that uses this permission. */
-    unsigned        peer_cnt;
+    pj_hash_entry_buf entry;
+    struct perm_t  *next_free;
+    unsigned        batch_id;
 
     /* Automatically renew this permission once it expires? */
     pj_bool_t       renew;
@@ -96,10 +97,7 @@ struct perm_t
     /* The permission expiration */
     pj_time_val     expiry;
 
-    /* Arbitrary/random pointer value (token) to map this perm with the
-     * request to create it. It is used to invalidate this perm when the
-     * request fails.
-     */
+    /* Only a failure of the latest request invalidates this permission. */
     void           *req_token;
 };
 
@@ -153,6 +151,11 @@ struct pj_turn_session
 
     pj_hash_table_t     *ch_table;
     pj_hash_table_t     *perm_table;
+    struct perm_t       *perm_free;
+    unsigned             perm_batch_id;
+    unsigned             perm_req_id;
+    unsigned             perm_epoch;
+    pj_size_t            software_len;
 
     struct conn_bind_t   conn_bind_free;
 
@@ -204,7 +207,6 @@ static struct ch_t *lookup_ch_by_chnum(pj_turn_session *sess,
                                        pj_uint16_t chnum);
 static struct perm_t *lookup_perm(pj_turn_session *sess,
                                   const pj_sockaddr_t *addr,
-                                  unsigned addr_len,
                                   pj_bool_t update);
 static void invalidate_perm(pj_turn_session *sess,
                             struct perm_t *perm);
@@ -255,12 +257,20 @@ PJ_DEF(pj_status_t) pj_turn_session_create( const pj_stun_config *cfg,
     pj_pool_t *pool;
     pj_turn_session *sess;
     pj_stun_session_cb stun_cb;
+    pj_stun_tp_type stun_tp;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(cfg && cfg->pf && cb && p_sess, PJ_EINVAL);
     PJ_ASSERT_RETURN(cb->on_send_pkt, PJ_EINVAL);
 
     PJ_UNUSED_ARG(options);
+
+    switch (conn_type) {
+    case PJ_TURN_TP_UDP: stun_tp = PJ_STUN_TP_UDP; break;
+    case PJ_TURN_TP_TCP: stun_tp = PJ_STUN_TP_TCP; break;
+    case PJ_TURN_TP_TLS: stun_tp = PJ_STUN_TP_TLS; break;
+    default: return PJ_EINVAL;
+    }
 
     if (name == NULL)
         name = "turn%p";
@@ -281,6 +291,7 @@ PJ_DEF(pj_status_t) pj_turn_session_create( const pj_stun_config *cfg,
 
     /* Copy STUN session */
     pj_memcpy(&sess->stun_cfg, cfg, sizeof(pj_stun_config));
+    sess->software_len = cfg->software_name.slen;
 
     /* Copy callback */
     pj_memcpy(&sess->cb, cb, sizeof(*cb));
@@ -317,7 +328,8 @@ PJ_DEF(pj_status_t) pj_turn_session_create( const pj_stun_config *cfg,
     stun_cb.on_request_complete = &stun_on_request_complete;
     stun_cb.on_rx_indication = &stun_on_rx_indication;
     status = pj_stun_session_create(&sess->stun_cfg, sess->obj_name, &stun_cb,
-                                    PJ_FALSE, sess->grp_lock, &sess->stun, conn_type);
+                                    PJ_FALSE, sess->grp_lock, &sess->stun,
+                                    stun_tp);
     if (status != PJ_SUCCESS) {
         do_destroy(sess);
         return status;
@@ -580,6 +592,8 @@ PJ_DEF(pj_status_t) pj_turn_session_set_software_name( pj_turn_session *sess,
 
     pj_grp_lock_acquire(sess->grp_lock);
     status = pj_stun_session_set_software_name(sess->stun, sw);
+    if (status == PJ_SUCCESS)
+        sess->software_len = sw ? sw->slen : 0;
     pj_grp_lock_release(sess->grp_lock);
 
     return status;
@@ -848,104 +862,152 @@ PJ_DEF(pj_status_t) pj_turn_session_alloc(pj_turn_session *sess,
 }
 
 
-/*
- * Install or renew permissions
+/* Reserve the attributes appended by STUN's apply_msg_options(). TURN
+ * sessions do not use FINGERPRINT. Each string is padded to four bytes.
  */
+static pj_status_t perm_budget(const pj_turn_session *sess,
+                               const pj_stun_tx_data *tdata,
+                               unsigned *slots, unsigned *bytes)
+{
+    const pj_stun_req_cred_info *auth = &tdata->auth_info;
+    pj_size_t lengths[4];
+    unsigned i, count = 0, size = sizeof(pj_stun_msg_hdr);
+
+    lengths[0] = sess->software_len;
+    lengths[1] = auth->username.slen;
+    lengths[2] = auth->realm.slen;
+    lengths[3] = auth->nonce.slen;
+    for (i=0; i<PJ_ARRAY_SIZE(lengths); ++i) {
+        if (lengths[i]) {
+            if (lengths[i] > PJ_STUN_MAX_PKT_LEN)
+                return PJ_ETOOBIG;
+            size += 4 + (((unsigned)lengths[i] + 3) & ~3u);
+            ++count;
+        }
+    }
+    if (auth->username.slen && auth->auth_key.slen) {
+        size += sizeof(pj_stun_msgint_attr);
+        ++count;
+    }
+    if (count >= PJ_STUN_MAX_ATTR)
+        return PJ_ETOOMANY;
+    if (size >= PJ_STUN_MAX_PKT_LEN)
+        return PJ_ETOOBIG;
+    *slots = PJ_STUN_MAX_ATTR - count;
+    *bytes = PJ_STUN_MAX_PKT_LEN - size;
+    return PJ_SUCCESS;
+}
+
+
 PJ_DEF(pj_status_t) pj_turn_session_set_perm( pj_turn_session *sess,
                                               unsigned addr_cnt,
                                               const pj_sockaddr addr[],
                                               unsigned options)
 {
-    pj_stun_tx_data *tdata;
-    pj_hash_iterator_t it_buf, *it;
-    void *req_token;
-    unsigned i, attr_added=0;
-    pj_status_t status;
+    unsigned i = 0, batch_id, epoch;
+    pj_status_t status = PJ_SUCCESS;
 
     PJ_ASSERT_RETURN(sess && addr_cnt && addr, PJ_EINVAL);
 
     pj_grp_lock_acquire(sess->grp_lock);
 
-    /* Create a bare CreatePermission request */
-    status = pj_stun_session_create_req(sess->stun,
-                                        PJ_STUN_CREATE_PERM_REQUEST,
-                                        PJ_STUN_MAGIC, NULL, &tdata);
-    if (status != PJ_SUCCESS) {
-        pj_grp_lock_release(sess->grp_lock);
-        return status;
-    }
+    epoch = sess->perm_epoch;
+    batch_id = ++sess->perm_batch_id;
+    while (i < addr_cnt) {
+        pj_stun_tx_data *tdata;
+        void *token;
+        unsigned slots, bytes;
 
-    /* Create request token to map the request to the perm structures
-     * which the request belongs.
-     */
-    req_token = (void*)(pj_ssize_t)pj_rand();
+        if (sess->state != PJ_TURN_STATE_READY || epoch != sess->perm_epoch) {
+            status = PJ_EINVALIDOP;
+            break;
+        }
+        status = pj_stun_session_create_req(sess->stun,
+                                           PJ_STUN_CREATE_PERM_REQUEST,
+                                           PJ_STUN_MAGIC, NULL, &tdata);
+        if (status != PJ_SUCCESS)
+            break;
+        token = (void*)(pj_size_t)++sess->perm_req_id;
+        status = perm_budget(sess, tdata, &slots, &bytes);
+        while (status == PJ_SUCCESS && i < addr_cnt) {
+            struct perm_t *perm = lookup_perm(sess, &addr[i], PJ_FALSE);
+            unsigned size = 8 + pj_sockaddr_get_addr_len(&addr[i]);
 
-    /* Process the addresses */
-    for (i=0; i<addr_cnt; ++i) {
-        struct perm_t *perm;
-
-        /* Lookup the perm structure and create if it doesn't exist */
-        perm = lookup_perm(sess, &addr[i], pj_sockaddr_get_len(&addr[i]),
-                           PJ_TRUE);
-        perm->renew = (options & 0x01);
-
-        /* Only add to the request if the request doesn't contain this
-         * address yet.
-         */
-        if (perm->req_token != req_token) {
-            perm->req_token = req_token;
-
-            /* Add XOR-PEER-ADDRESS */
-            status = pj_stun_msg_add_sockaddr_attr(tdata->pool, tdata->msg,
-                                                   PJ_STUN_ATTR_XOR_PEER_ADDR,
-                                                   PJ_TRUE,
-                                                   &addr[i],
-                                                   sizeof(addr[i]));
+            if (perm && perm->batch_id == batch_id) {
+                ++i;
+                continue;
+            }
+            if (!slots || bytes < size) {
+                if (!tdata->msg->attr_count)
+                    status = PJ_ETOOBIG;
+                break;
+            }
+            status = pj_stun_msg_add_sockaddr_attr(
+                         tdata->pool, tdata->msg, PJ_STUN_ATTR_XOR_PEER_ADDR,
+                         PJ_TRUE, &addr[i], pj_sockaddr_get_len(&addr[i]));
             if (status != PJ_SUCCESS)
-                goto on_error;
+                break;
 
-            ++attr_added;
+            perm = lookup_perm(sess, &addr[i], PJ_TRUE);
+            perm->renew = options & 1;
+            perm->batch_id = batch_id;
+            perm->req_token = token;
+            bytes -= size;
+            --slots;
+            ++i;
+        }
+        if (status == PJ_SUCCESS) {
+            status = pj_stun_session_send_msg(
+                         sess->stun, token, PJ_FALSE,
+                         sess->conn_type == PJ_TURN_TP_UDP, sess->srv_addr,
+                         pj_sockaddr_get_len(sess->srv_addr), tdata);
+            if (status == PJ_EPENDING)
+                status = PJ_SUCCESS;
+        } else {
+            pj_stun_msg_destroy_tdata(sess->stun, tdata);
+        }
+        if (status != PJ_SUCCESS) {
+            pj_hash_iterator_t it_buf, *it;
+
+            it = pj_hash_first(sess->perm_table, &it_buf);
+            while (it) {
+                struct perm_t *perm = (struct perm_t*)
+                                      pj_hash_this(sess->perm_table, it);
+                it = pj_hash_next(sess->perm_table, it);
+                if (perm->req_token == token)
+                    invalidate_perm(sess, perm);
+            }
+            break;
         }
     }
-
-    /* No address to set */
-    if (attr_added == 0) {
-        pj_stun_msg_destroy_tdata(sess->stun, tdata);
-        pj_grp_lock_release(sess->grp_lock);
-        return PJ_SUCCESS;
-    }
-
-    /* Send the request */
-    status = pj_stun_session_send_msg(sess->stun, req_token, PJ_FALSE,
-                                      (sess->conn_type==PJ_TURN_TP_UDP),
-                                      sess->srv_addr,
-                                      pj_sockaddr_get_len(sess->srv_addr),
-                                      tdata);
-    if (status != PJ_SUCCESS) {
-        /* tdata is already destroyed */
-        tdata = NULL;
-        goto on_error;
-    }
-
     pj_grp_lock_release(sess->grp_lock);
-    return PJ_SUCCESS;
+    return status;
+}
 
-on_error:
-    /* destroy tdata */
-    if (tdata) {
-        pj_stun_msg_destroy_tdata(sess->stun, tdata);
-    }
-    /* invalidate perm structures associated with this request */
+PJ_DEF(void) pj_turn_session_clear_permissions(pj_turn_session *sess)
+{
+    pj_hash_iterator_t it_buf, *it;
+
+    PJ_ASSERT_ON_FAIL(sess, return);
+    pj_grp_lock_acquire(sess->grp_lock);
+    ++sess->perm_epoch;
     it = pj_hash_first(sess->perm_table, &it_buf);
     while (it) {
         struct perm_t *perm = (struct perm_t*)
                               pj_hash_this(sess->perm_table, it);
         it = pj_hash_next(sess->perm_table, it);
-        if (perm->req_token == req_token)
-            invalidate_perm(sess, perm);
+        invalidate_perm(sess, perm);
+    }
+    /* ChannelBind also renews a permission. Keep the number reserved for
+     * the same peer, but ignore late responses and stop refreshing it.
+     */
+    it = pj_hash_first(sess->ch_table, &it_buf);
+    while (it) {
+        struct ch_t *ch = (struct ch_t*)pj_hash_this(sess->ch_table, it);
+        ch->active = ch->bound = PJ_FALSE;
+        it = pj_hash_next(sess->ch_table, it);
     }
     pj_grp_lock_release(sess->grp_lock);
-    return status;
 }
 
 /*
@@ -1068,7 +1130,7 @@ PJ_DEF(pj_status_t) pj_turn_session_sendto3(pj_turn_session *sess,
     pj_grp_lock_acquire(sess->grp_lock);
 
     /* Lookup permission first */
-    perm = lookup_perm(sess, addr, pj_sockaddr_get_len(addr), PJ_FALSE);
+    perm = lookup_perm(sess, addr, PJ_FALSE);
     if (perm == NULL) {
         /* Permission doesn't exist, install it first */
         char ipstr[PJ_INET6_ADDRSTRLEN+2];
@@ -1197,6 +1259,7 @@ PJ_DEF(pj_status_t) pj_turn_session_bind_channel(pj_turn_session *sess,
     ch = lookup_ch_by_addr(sess, peer_adr, pj_sockaddr_get_len(peer_adr),
                            PJ_TRUE, PJ_FALSE);
     pj_assert(ch);
+    ch->active = PJ_TRUE;
 
     if (ch->num != PJ_TURN_INVALID_CHANNEL) {
         /* Channel is already bound. This is a refresh request. */
@@ -1763,6 +1826,8 @@ static void stun_on_request_complete(pj_stun_session *stun,
             /* Successful ChannelBind response */
             struct ch_t *ch = (struct ch_t*)token;
 
+            if (!ch->active)
+                return;
             pj_assert(ch->num != PJ_TURN_INVALID_CHANNEL);
             ch->bound = PJ_TRUE;
 
@@ -2165,7 +2230,7 @@ static struct ch_t *lookup_ch_by_addr(pj_turn_session *sess,
      * during refreshing.
      */
     if (ch && update) {
-        lookup_perm(sess, &ch->addr, pj_sockaddr_get_len(&ch->addr), PJ_TRUE);
+        lookup_perm(sess, &ch->addr, PJ_TRUE);
     }
 
     return ch;
@@ -2188,30 +2253,28 @@ static struct ch_t *lookup_ch_by_chnum(pj_turn_session *sess,
  */
 static struct perm_t *lookup_perm(pj_turn_session *sess,
                                   const pj_sockaddr_t *addr,
-                                  unsigned addr_len,
                                   pj_bool_t update)
 {
     pj_uint32_t hval = 0;
-    pj_sockaddr perm_addr;
+    unsigned key_len = pj_sockaddr_get_addr_len(addr);
     struct perm_t *perm;
 
-    /* make sure port number if zero */
-    if (pj_sockaddr_get_port(addr) != 0) {
-        pj_memcpy(&perm_addr, addr, addr_len);
-        pj_sockaddr_set_port(&perm_addr, 0);
-        addr = &perm_addr;
-    }
-
-    /* lookup and create if it doesn't exist and wanted */
-    perm = (struct perm_t*)
-           pj_hash_get(sess->perm_table, addr, addr_len, &hval);
+    perm = (struct perm_t*)pj_hash_get(sess->perm_table,
+                                       pj_sockaddr_get_addr(addr),
+                                       key_len, &hval);
     if (perm == NULL && update) {
-        perm = PJ_POOL_ZALLOC_T(sess->pool, struct perm_t);
-        pj_memcpy(&perm->addr, addr, addr_len);
+        if (sess->perm_free) {
+            perm = sess->perm_free;
+            sess->perm_free = perm->next_free;
+            pj_bzero(perm, sizeof(*perm));
+        } else {
+            perm = PJ_POOL_ZALLOC_T(sess->pool, struct perm_t);
+        }
+        pj_sockaddr_cp(&perm->addr, addr);
         perm->hval = hval;
 
-        pj_hash_set(sess->pool, sess->perm_table, &perm->addr, addr_len,
-                    perm->hval, perm);
+        pj_hash_set_np(sess->perm_table, pj_sockaddr_get_addr(&perm->addr),
+                       key_len, hval, perm->entry, perm);
     }
 
     if (perm && update) {
@@ -2229,8 +2292,10 @@ static struct perm_t *lookup_perm(pj_turn_session *sess,
 static void invalidate_perm(pj_turn_session *sess,
                             struct perm_t *perm)
 {
-    pj_hash_set(NULL, sess->perm_table, &perm->addr,
-                pj_sockaddr_get_len(&perm->addr), perm->hval, NULL);
+    pj_hash_set(NULL, sess->perm_table, pj_sockaddr_get_addr(&perm->addr),
+                pj_sockaddr_get_addr_len(&perm->addr), perm->hval, NULL);
+    perm->next_free = sess->perm_free;
+    sess->perm_free = perm;
 }
 
 /*
@@ -2239,12 +2304,13 @@ static void invalidate_perm(pj_turn_session *sess,
 static unsigned refresh_permissions(pj_turn_session *sess,
                                     const pj_time_val *now)
 {
-    pj_stun_tx_data *tdata = NULL;
+    pj_pool_t *pool = NULL;
+    pj_sockaddr *addrs = NULL;
     unsigned count = 0;
-    void *req_token = NULL;
     pj_hash_iterator_t *it, itbuf;
     pj_status_t status;
 
+    /* Don't keep a hash iterator across sends: callbacks can reset peers. */
     it = pj_hash_first(sess->perm_table, &itbuf);
     while (it) {
         struct perm_t *perm = (struct perm_t*)
@@ -2254,42 +2320,16 @@ static unsigned refresh_permissions(pj_turn_session *sess,
 
         if (perm->expiry.sec-1 <= now->sec) {
             if (perm->renew) {
-                /* Renew this permission */
-                if (tdata == NULL) {
-                    /* Create a bare CreatePermission request */
-                    status = pj_stun_session_create_req(
-                                        sess->stun,
-                                        PJ_STUN_CREATE_PERM_REQUEST,
-                                        PJ_STUN_MAGIC, NULL, &tdata);
-                    if (status != PJ_SUCCESS) {
-                        PJ_PERROR(1,(sess->obj_name, status,
-                                  "Error creating CreatePermission request"));
+                if (!pool) {
+                    pj_size_t size = pj_hash_count(sess->perm_table) *
+                                     sizeof(*addrs);
+                    pool = pj_pool_create(sess->stun_cfg.pf, "turn-perm",
+                                          size + 512, 512, NULL);
+                    if (!pool)
                         return 0;
-                    }
-
-                    /* Create request token to map the request to the perm
-                     * structures which the request belongs.
-                     */
-                    req_token = (void*)(pj_ssize_t)pj_rand();
+                    addrs = (pj_sockaddr*)pj_pool_alloc(pool, size);
                 }
-
-                status = pj_stun_msg_add_sockaddr_attr(
-                                        tdata->pool,
-                                        tdata->msg,
-                                        PJ_STUN_ATTR_XOR_PEER_ADDR,
-                                        PJ_TRUE,
-                                        &perm->addr,
-                                        sizeof(perm->addr));
-                if (status != PJ_SUCCESS) {
-                    pj_stun_msg_destroy_tdata(sess->stun, tdata);
-                    return 0;
-                }
-
-                perm->expiry = *now;
-                perm->expiry.sec += PJ_TURN_PERM_TIMEOUT-sess->ka_interval-1;
-                perm->req_token = req_token;
-                ++count;
-
+                pj_sockaddr_cp(&addrs[count++], &perm->addr);
             } else {
                 /* This permission has expired and app doesn't want
                  * us to renew, so delete it from the hash table.
@@ -2299,12 +2339,9 @@ static unsigned refresh_permissions(pj_turn_session *sess,
         }
     }
 
-    if (tdata) {
-        status = pj_stun_session_send_msg(sess->stun, req_token, PJ_FALSE,
-                                          (sess->conn_type==PJ_TURN_TP_UDP),
-                                          sess->srv_addr,
-                                          pj_sockaddr_get_len(sess->srv_addr),
-                                          tdata);
+    if (count) {
+        status = pj_turn_session_set_perm(sess, count, addrs, 1);
+        pj_pool_release(pool);
         if (status != PJ_SUCCESS) {
             PJ_PERROR(1,(sess->obj_name, status,
                       "Error sending CreatePermission request"));

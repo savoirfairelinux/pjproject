@@ -1848,7 +1848,48 @@ PJ_DEF(pj_status_t) pj_ice_strans_change_role( pj_ice_strans *ice_st,
     return pj_ice_sess_change_role(ice_st->ice, new_role);
 }
 
-static pj_status_t setup_turn_perm( pj_ice_strans *ice_st)
+static pj_status_t setup_relay_perm(pj_ice_strans_comp *comp, unsigned idx,
+                                    const pj_sockaddr *relay)
+{
+    pj_ice_strans *ice_st = comp->ice_st;
+    const pj_ice_sess *ice = ice_st->ice;
+    pj_ice_cand_transport transport;
+    pj_pool_t *pool;
+    pj_sockaddr *addrs;
+    pj_size_t size;
+    unsigned i, count = 0;
+    pj_status_t status = PJ_SUCCESS;
+
+    if (!ice || !ice->rcand_cnt)
+        return PJ_SUCCESS;
+
+    /* TCP allocations advertise a passive candidate, regardless of the
+     * transport of the control connection to the TURN server.
+     */
+    transport = ice_st->cfg.turn_tp[idx].alloc_param.peer_conn_type ==
+                PJ_TURN_TP_TCP ? PJ_CAND_TCP_ACTIVE : PJ_CAND_UDP;
+    size = ice->rcand_cnt * sizeof(*addrs);
+    pool = pj_pool_create(ice_st->pf, "ice-perm", size + 512, 512, NULL);
+    if (!pool)
+        return PJ_ENOMEM;
+    addrs = (pj_sockaddr*)pj_pool_alloc(pool, size);
+    for (i=0; i<ice->rcand_cnt; ++i) {
+        const pj_ice_sess_cand *cand = &ice->rcand[i];
+        if (cand->comp_id == comp->comp_id && cand->transport == transport &&
+            cand->addr.addr.sa_family == relay->addr.sa_family)
+        {
+            pj_sockaddr_cp(&addrs[count++], &cand->addr);
+        }
+    }
+    if (count) {
+        status = pj_turn_sock_set_perm(comp->turn[idx].sock, count, addrs,
+                                       PJ_ICE_ST_USE_TURN_PERMANENT_PERM);
+    }
+    pj_pool_release(pool);
+    return status;
+}
+
+static pj_status_t setup_turn_perm(pj_ice_strans *ice_st)
 {
     unsigned n;
     pj_status_t status;
@@ -1860,39 +1901,18 @@ static pj_status_t setup_turn_perm( pj_ice_strans *ice_st)
         for (i=0; i<comp_cnt; ++i) {
             pj_ice_strans_comp *comp = ice_st->comp[i];
             pj_turn_session_info info;
-            pj_sockaddr addrs[PJ_ICE_ST_MAX_CAND];
-            unsigned j, count=0;
-            unsigned rem_cand_cnt;
-            const pj_ice_sess_cand *rem_cand;
 
-            if (!comp->turn[n].sock)
+            if (!comp->turn[n].sock || comp->turn[n].err_cnt)
                 continue;
 
             status = pj_turn_sock_get_info(comp->turn[n].sock, &info);
             if (status != PJ_SUCCESS || info.state != PJ_TURN_STATE_READY)
                 continue;
 
-            /* Gather remote addresses for this component */
-            rem_cand_cnt = ice_st->ice->rcand_cnt;
-            rem_cand = ice_st->ice->rcand;
-
-            for (j=0; j<rem_cand_cnt && count<PJ_ARRAY_SIZE(addrs); ++j) {
-                if (rem_cand[j].comp_id==i+1 &&
-                    rem_cand[j].addr.addr.sa_family==
-                    ice_st->cfg.turn_tp[n].af)
-                {
-                    pj_sockaddr_cp(&addrs[count++], &rem_cand[j].addr);
-                }
-            }
-
-            if (count && !comp->turn[n].err_cnt && comp->turn[n].sock) {
-                status = pj_turn_sock_set_perm(
-                                    comp->turn[n].sock, count,
-                                    addrs, PJ_ICE_ST_USE_TURN_PERMANENT_PERM);
-                if (status != PJ_SUCCESS) {
-                    pj_ice_strans_stop_ice(ice_st);
-                    return status;
-                }
+            status = setup_relay_perm(comp, n, &info.relay_addr);
+            if (status != PJ_SUCCESS) {
+                pj_ice_strans_stop_ice(ice_st);
+                return status;
             }
         }
     }
@@ -2046,6 +2066,8 @@ PJ_DEF(pj_status_t) pj_ice_strans_stop_ice(pj_ice_strans *ice_st)
     pj_grp_lock_acquire(ice_st->grp_lock);
 
     if (ice_st->ice) {
+        unsigned i, j;
+
         /* Only the head has reached the transport. Don't let a completion
          * (including cancellation on close) drain old data into a new ICE
          * session. A pending UDP send still owns its head buffer.
@@ -2062,6 +2084,13 @@ PJ_DEF(pj_status_t) pj_ice_strans_stop_ice(pj_ice_strans *ice_st)
         ice_st->ice = NULL;
         pj_ice_sess_detach_grp_lock(ice_st->ice_prev, &ice_st->ice_prev_hndlr);
         pj_ice_sess_destroy(ice_st->ice_prev);
+        for (i=0; i<ice_st->comp_cnt; ++i) {
+            for (j=0; j<ice_st->cfg.turn_tp_cnt; ++j) {
+                pj_turn_sock *sock = ice_st->comp[i]->turn[j].sock;
+                if (sock)
+                    pj_turn_sock_clear_permissions(sock);
+            }
+        }
 #if PJ_HAS_TCP
         close_tcp_peers(ice_st, PJ_FALSE);
 #endif
@@ -3251,9 +3280,6 @@ static void turn_on_state(pj_turn_sock *turn_sock, pj_turn_state_t old_state,
         if (comp->ice_st->cfg.opt.trickle != PJ_ICE_SESS_TRICKLE_DISABLED &&
             pj_ice_strans_has_sess(comp->ice_st))
         {
-            pj_sockaddr addrs[PJ_ICE_ST_MAX_CAND];
-            pj_ice_sess *sess = comp->ice_st->ice;
-            unsigned j, count=0;
             pj_status_t status;
 
             /* Add the candidate */
@@ -3275,19 +3301,8 @@ static void turn_on_state(pj_turn_sock *turn_sock, pj_turn_state_t old_state,
                           comp->comp_id, cand_idx, cand->transport_id));
                 sess_fail(comp->ice_st, PJ_ICE_STRANS_OP_INIT,
                           "adding TURN candidate failed", status);
-            }
-
-            /* Gather remote addresses for this component */
-            for (j=0; j<sess->rcand_cnt && count<PJ_ARRAY_SIZE(addrs); ++j) {
-                if (sess->rcand[j].addr.addr.sa_family==
-                    rel_info.relay_addr.addr.sa_family)
-                {
-                    pj_sockaddr_cp(&addrs[count++], &sess->rcand[j].addr);
-                }
-            }
-
-            if (count) {
-                status = pj_turn_sock_set_perm(turn_sock, count, addrs, 0);
+            } else {
+                status = setup_relay_perm(comp, tp_idx, &rel_info.relay_addr);
                 if (status != PJ_SUCCESS) {
                     PJ_PERROR(4,(comp->ice_st->obj_name, status,
                               "Comp %d/%d: TURN set perm (tpid=%d) failed",

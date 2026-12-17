@@ -34,6 +34,7 @@ struct test_result
     pj_status_t last_status;
     unsigned    conn_status_cnt;
     pj_status_t last_conn_status;
+    pj_bool_t   conn_ready;
     pj_uint32_t last_conn_id;
     pj_sockaddr last_conn_peer;
 };
@@ -70,6 +71,14 @@ struct test_session_cfg
     } srv;
 };
 
+struct perm_probe
+{
+    pj_pool_t *pool;
+    unsigned   requests;
+    unsigned   peers;
+    unsigned   seen[40];
+};
+
 struct legacy_turn_test
 {
     pj_turn_session       *sess;
@@ -77,6 +86,7 @@ struct legacy_turn_test
     pj_ioqueue_op_key_t    send_key;
     pj_turn_state_t        state;
     unsigned               send_count;
+    struct perm_probe     *probe;
 };
 
 static pj_status_t legacy_turn_send_pkt(pj_turn_session *sess,
@@ -119,6 +129,34 @@ static pj_status_t legacy_turn_send_pkt(pj_turn_session *sess,
         (struct legacy_turn_test *)pj_turn_session_get_user_data(sess);
     pj_ssize_t size = pkt_len;
 
+    if (test->probe) {
+        struct perm_probe *probe = test->probe;
+        pj_stun_msg *msg;
+        unsigned i;
+
+        if (pkt_len > PJ_STUN_MAX_PKT_LEN ||
+            pj_stun_msg_decode(probe->pool, pkt, pkt_len, PJ_STUN_IS_DATAGRAM,
+                               &msg, NULL, NULL) != PJ_SUCCESS)
+            return PJ_EBUG;
+        if (msg->hdr.type == PJ_STUN_CREATE_PERM_REQUEST) {
+            if (!pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_USERNAME, 0) ||
+                !pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_REALM, 0) ||
+                !pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_NONCE, 0) ||
+                !pj_stun_msg_find_attr(msg, PJ_STUN_ATTR_MESSAGE_INTEGRITY, 0))
+                return PJ_EBUG;
+            ++probe->requests;
+            for (i=0; i<msg->attr_count; ++i) {
+                pj_stun_sockaddr_attr *a = (pj_stun_sockaddr_attr*)msg->attr[i];
+                unsigned idx;
+                if (a->hdr.type != PJ_STUN_ATTR_XOR_PEER_ADDR)
+                    continue;
+                idx = pj_ntohl(a->sockaddr.ipv4.sin_addr.s_addr) - 0xc0000201;
+                if (idx >= PJ_ARRAY_SIZE(probe->seen) || probe->seen[idx]++)
+                    return PJ_EBUG;
+                ++probe->peers;
+            }
+        }
+    }
     ++test->send_count;
     return pj_activesock_sendto(test->sock, &test->send_key, pkt, &size, 0,
                                 dst_addr, addr_len);
@@ -216,6 +254,27 @@ static int create_test_session(pj_stun_config  *stun_cfg,
     turn_sock_cb.on_connection_status = &turn_on_connection_status;
 
     pj_turn_sock_cfg_default(&turn_sock_cfg);
+    if (cfg->client.peer_tcp) {
+        pj_sock_t fd = PJ_INVALID_SOCKET;
+        pj_sockaddr *addr = &turn_sock_cfg.bound_addr;
+        pj_str_t host = use_ipv6 ? pj_str("::1") : pj_str("127.0.0.1");
+        int len = sizeof(*addr);
+
+        /* Pick a free port, then configure it as a fixed control port. */
+        status = pj_sockaddr_init(GET_AF(use_ipv6), addr, &host, 0);
+        if (status == PJ_SUCCESS)
+            status = pj_sock_socket(GET_AF(use_ipv6), pj_SOCK_STREAM(), 0, &fd);
+        if (status == PJ_SUCCESS)
+            status = pj_sock_bind(fd, addr, pj_sockaddr_get_len(addr));
+        if (status == PJ_SUCCESS)
+            status = pj_sock_getsockname(fd, addr, &len);
+        if (fd != PJ_INVALID_SOCKET)
+            pj_sock_close(fd);
+        if (status != PJ_SUCCESS) {
+            destroy_session(sess);
+            return -19;
+        }
+    }
 #if USE_TLS
     turn_sock_cfg.tls_cfg.verify_server = cfg->client.tls_verify_server;
     if (cfg->client.tls_ca_file)
@@ -407,6 +466,7 @@ static void turn_on_connection_status(pj_turn_sock *turn_sock,
 
     sess->result.conn_status_cnt++;
     sess->result.last_conn_status = status;
+    sess->result.conn_ready = pj_turn_sock_has_dataconn(turn_sock, peer_addr);
     sess->result.last_conn_id = conn_id;
     pj_sockaddr_cp(&sess->result.last_conn_peer, peer_addr);
 
@@ -775,6 +835,71 @@ on_return:
     return rc;
 }
 
+static int permission_test(pj_stun_config *cfg, struct legacy_turn_test *test,
+                           pj_pool_t *pool)
+{
+    struct perm_probe *probe = PJ_POOL_ZALLOC_T(pool, struct perm_probe);
+    unsigned i, count = PJ_ARRAY_SIZE(probe->seen);
+    pj_sockaddr *peers = (pj_sockaddr*)pj_pool_calloc(pool, 2 * count,
+                                                      sizeof(*peers));
+    pj_str_t software;
+
+    for (i=0; i<count; ++i) {
+        pj_sockaddr_init(pj_AF_INET(), &peers[i], NULL, 1234);
+        peers[i].ipv4.sin_addr.s_addr = pj_htonl(0xc0000201 + i);
+        peers[count+i] = peers[i];
+        pj_sockaddr_set_port(&peers[count+i], 4321);
+    }
+
+    /* Repeat every IP across request boundaries. Then make packet size
+     * rather than the attribute count the limiting factor.
+     */
+    test->probe = probe;
+    probe->pool = pool;
+    if (pj_turn_session_set_perm(test->sess, 2 * count, peers, 1) ||
+        probe->peers != count)
+        return -612;
+    poll_events(cfg, 100, PJ_FALSE);
+    software.slen = PJ_STUN_MAX_PKT_LEN - 156;
+    software.ptr = (char*)pj_pool_alloc(pool, software.slen);
+    pj_memset(software.ptr, 's', software.slen);
+    pj_bzero(probe, sizeof(*probe));
+    probe->pool = pool;
+    if (pj_turn_session_set_software_name(test->sess, &software) ||
+        pj_turn_session_set_perm(test->sess, 2 * count, peers, 1) ||
+        probe->peers != count || probe->requests < 2)
+        return -613;
+    poll_events(cfg, 100, PJ_FALSE);
+
+#if PJ_TURN_PERM_TIMEOUT <= 10 && PJ_TURN_KEEP_ALIVE_SEC <= 3
+    /* Short-timeout builds can exercise the actual renewal timer. */
+    for (i=0; i<2; ++i) {
+        pj_time_val now, deadline;
+        unsigned expected = i ? 1 : count;
+
+        pj_bzero(probe, sizeof(*probe));
+        probe->pool = pool;
+        pj_gettimeofday(&deadline);
+        deadline.sec += PJ_TURN_PERM_TIMEOUT + 5;
+        do {
+            poll_events(cfg, 20, PJ_FALSE);
+            pj_gettimeofday(&now);
+        } while (probe->peers < expected && PJ_TIME_VAL_LT(now, deadline));
+        if (probe->peers != expected || !probe->seen[0])
+            return -614;
+        pj_turn_session_clear_permissions(test->sess);
+        test->probe = NULL;
+        if (pj_turn_session_set_perm(test->sess, 1, peers, 1))
+            return -615;
+        poll_events(cfg, 100, PJ_FALSE);
+        test->probe = probe;
+    }
+#endif
+    test->probe = NULL;
+    pj_turn_session_clear_permissions(test->sess);
+    return pj_turn_session_set_software_name(test->sess, &cfg->software_name);
+}
+
 static int legacy_callback_test(pj_stun_config *stun_cfg)
 {
     struct legacy_turn_test test;
@@ -913,6 +1038,23 @@ static int legacy_callback_test(pj_stun_config *stun_cfg)
         PJ_LOG(1,(THIS_FILE, "legacy TURN send status=%d sends=%u->%u",
                   status, before, test.send_count));
         rc = -611;
+        goto on_return;
+    }
+
+    rc = permission_test(stun_cfg, &test, pool);
+    test.probe = NULL;
+    if (rc != 0)
+        goto on_return;
+
+    /* Same allocation, new call: even the old peer needs a new permission. */
+    before = test.send_count;
+    status = pj_turn_session_sendto(test.sess, (const pj_uint8_t*)payload,
+                                    sizeof(payload)-1, &peer_addr,
+                                    pj_sockaddr_get_len(&peer_addr));
+    if (status != PJ_SUCCESS || test.send_count != before + 2 ||
+        !peer_received(stun_cfg, peer, payload))
+    {
+        rc = -616;
     }
 
 on_return:
@@ -1515,7 +1657,11 @@ static int conn_bind_test(pj_stun_config *stun_cfg,
     while (sess->result.conn_status_cnt == 0) {
         pj_time_val now;
 
-        poll_events(stun_cfg, 10, PJ_FALSE);
+        if (pj_turn_sock_has_dataconn(sess->turn_sock, &connect_addr)) {
+            destroy_session(sess);
+            return -315;
+        }
+        poll_events(stun_cfg, 10, PJ_TRUE);
 
         pj_gettimeofday(&now);
         if (now.sec - tstart.sec > 5)
@@ -1523,6 +1669,7 @@ static int conn_bind_test(pj_stun_config *stun_cfg,
     }
 
     if (sess->result.conn_status_cnt != 1 ||
+        sess->result.conn_ready != accept_bind ||
         (sess->result.last_conn_status == PJ_SUCCESS) != accept_bind)
     {
         PJ_LOG(3,("", "    error: expecting ConnectionBind %s, got %d "

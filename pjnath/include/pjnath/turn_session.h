@@ -816,7 +816,8 @@ PJ_DECL(pj_status_t) pj_turn_session_alloc(pj_turn_session *sess,
  * Create or renew permission in the TURN server for the specified peer IP
  * addresses. Application must install permission for a particular (peer)
  * IP address before it sends any data to that IP address, or otherwise
- * the TURN server will drop the data.
+ * the TURN server will drop the data. Duplicate IP addresses are ignored
+ * within a call. Large sets are split across multiple requests.
  *
  * @param sess          The TURN client session.
  * @param addr_cnt      Number of IP addresses.
@@ -834,6 +835,16 @@ PJ_DECL(pj_status_t) pj_turn_session_set_perm(pj_turn_session *sess,
                                               unsigned addr_cnt,
                                               const pj_sockaddr addr[],
                                               unsigned options);
+
+
+/**
+ * Forget peer permissions and stop refreshing them and their channel
+ * bindings, without releasing the allocation. Existing server-side
+ * permissions and bindings expire normally.
+ *
+ * @param sess          The TURN client session.
+ */
+PJ_DECL(void) pj_turn_session_clear_permissions(pj_turn_session *sess);
 
 
 /**
