@@ -842,6 +842,8 @@ PJ_DEF(pj_status_t) pj_ice_sess_add_cand(pj_ice_sess *ice,
         for (i=0; i<ice->lcand_cnt; ++i) {
             const pj_ice_sess_cand *c = &ice->lcand[i];
             if (c->comp_id==comp_id && c->type == type &&
+                c->transport == transport &&
+                c->transport_id == transport_id &&
                 pj_sockaddr_cmp(&c->addr, addr)==0 &&
                 pj_sockaddr_cmp(&c->base_addr, base_addr)==0)
             {
@@ -1267,9 +1269,19 @@ static pj_status_t prune_checklist(pj_ice_sess *ice,
                 }
             }
 
+            /* An active TCP socket binds directly from base_addr, even
+             * when the application does not advertise host candidates.
+             */
+            if (j == ice->lcand_cnt &&
+                srflx->transport == PJ_CAND_TCP_ACTIVE &&
+                pj_sockaddr_has_addr(&srflx->base_addr) &&
+                pj_sockaddr_get_port(&srflx->base_addr) != 9)
+            {
+                continue;
+            }
             if (j==ice->lcand_cnt) {
                 char baddr[PJ_INET6_ADDRSTRLEN];
-                /* Host candidate not found this this srflx! */
+                /* Host candidate not found for this srflx. */
                 LOG4((ice->obj_name,
                       "Base candidate %s:%d not found for srflx candidate %d",
                       pj_sockaddr_print(&srflx->base_addr, baddr,
@@ -1278,15 +1290,6 @@ static pj_status_t prune_checklist(pj_ice_sess *ice,
                       GET_LCAND_ID(srflx)));
                 return PJNATH_EICENOHOSTCAND;
             }
-        }
-
-        /* Section 6.2, RFC 6544 (https://tools.ietf.org/html/rfc6544)
-        * When the agent prunes the check list, it MUST also remove any pair
-        * for which the local candidate is a passive TCP candidate
-        */
-        if (clist->checks[i].lcand->transport == PJ_CAND_TCP_PASSIVE) {
-            remove_check(ice, clist, i, "local passive TCP");
-            i--;
         }
     }
 
@@ -2308,6 +2311,9 @@ static int discard_check(pj_ice_sess *ice, pj_ice_sess_checklist *clist,
     /* If none, discard the lowest prio */
     /* Re-sort before discarding the last */
     sort_checklist(ice, clist);
+    /* Succeeded checks are still needed for regular nomination. */
+    if (clist->checks[k-1].state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED)
+        return 0;
     if (!prio_lower_than ||
         pj_cmp_timestamp(&clist->checks[k-1].prio, prio_lower_than) < 0)
     {
@@ -2341,6 +2347,15 @@ static void end_of_cand_ind_timer(pj_timer_heap_t *th,
 }
 
 
+static pj_ice_cand_transport peer_transport(pj_ice_cand_transport transport)
+{
+    if (transport == PJ_CAND_TCP_ACTIVE)
+        return PJ_CAND_TCP_PASSIVE;
+    if (transport == PJ_CAND_TCP_PASSIVE)
+        return PJ_CAND_TCP_ACTIVE;
+    return transport;
+}
+
 /* Add remote candidates and create/update checklist */
 static pj_status_t add_rcand_and_update_checklist(
                               pj_ice_sess *ice,
@@ -2370,6 +2385,7 @@ static pj_status_t add_rcand_and_update_checklist(
                 const pj_ice_sess_cand *c1 = &rem_cand[i];
                 const pj_ice_sess_cand *c2 = &ice->rcand[j];
                 if (c1->comp_id==c2->comp_id && c1->type==c2->type &&
+                    c1->transport == c2->transport &&
                     pj_sockaddr_cmp(&c1->addr, &c2->addr)==0)
                 {
                     break;
@@ -2402,54 +2418,36 @@ static pj_status_t add_rcand_and_update_checklist(
     for (i=0; i<ice->lcand_cnt; ++i) {
         /* First index of remote cand to be paired with this local cand */
         unsigned rstart = (i >= ice->lcand_paired)? 0 : ice->rcand_paired;
+
+        /* RFC 6544 section 6.2: prune passive pairs at generation time.
+         * A later trickle update must not prune triggered checks on an
+         * accepted connection, including the pair needed for nomination.
+         */
+        if (ice->lcand[i].transport == PJ_CAND_TCP_PASSIVE)
+            continue;
+
         for (j=rstart; j<ice->rcand_cnt; ++j) {
 
             pj_ice_sess_cand *lcand = &ice->lcand[i];
             pj_ice_sess_cand *rcand = &ice->rcand[j];
             pj_ice_sess_check *chk = NULL;
 
-            if (clist->count >= PJ_ICE_MAX_CHECKS) {
-                // Instead of returning PJ_ETOOMANY, discard Failed/low-prio.
-                // If this check is actually the lowest prio, just skip it.
-                //return PJ_ETOOMANY;
-                pj_timestamp max_prio = CALC_CHECK_PRIO(ice, lcand, rcand);
-                if (discard_check(ice, clist, &max_prio) == 0)
-                    continue;
-            }
-
             /* A local candidate is paired with a remote candidate if
              * and only if the two candidates have the same component ID
-             * and have the same IP address version.
+             * and IP address version, and compatible transports.
              */
             if ((lcand->comp_id != rcand->comp_id) ||
-                (lcand->addr.addr.sa_family != rcand->addr.addr.sa_family))
+                (lcand->addr.addr.sa_family != rcand->addr.addr.sa_family) ||
+                peer_transport(lcand->transport) != rcand->transport)
             {
                 continue;
             }
 
-	    /* Section 6.2, RFC 6544 (https://tools.ietf.org/html/rfc6544)
-	     * As with UDP, check lists are formed only by full ICE implementations.
-	     * When forming candidate pairs, the following types of TCP candidates
-	     * can be paired with each other:
-	     *
-	     * Local           Remote
-	     * Candidate       Candidate
-	     * ---------------------------
-	     * tcp-so          tcp-so
-	     * tcp-active      tcp-passive
-	     * tcp-passive     tcp-active
-	     */
-	    if ((lcand->transport == PJ_CAND_UDP &&
-		 rcand->transport != PJ_CAND_UDP) ||
-		(lcand->transport == PJ_CAND_TCP_PASSIVE &&
-		 rcand->transport != PJ_CAND_TCP_ACTIVE) ||
-		(lcand->transport == PJ_CAND_TCP_ACTIVE &&
-		 rcand->transport != PJ_CAND_TCP_PASSIVE) ||
-		(lcand->transport == PJ_CAND_TCP_SO &&
-		 rcand->transport != PJ_CAND_TCP_SO))
-	    {
-		continue;
-	    }
+            if (clist->count >= PJ_ICE_MAX_CHECKS) {
+                pj_timestamp max_prio = CALC_CHECK_PRIO(ice, lcand, rcand);
+                if (discard_check(ice, clist, &max_prio) == 0)
+                    continue;
+            }
 #if 0
             /* Trickle ICE:
              * Make sure that pair has not been added to checklist
@@ -3155,6 +3153,7 @@ static void start_nominated_check(pj_ice_sess *ice)
             pj_ice_sess_check *c = &ice->clist.checks[j];
             if (c->state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED &&
                 c->rcand == vc->rcand &&
+                c->lcand->transport == vc->lcand->transport &&
                 c->lcand->transport_id == vc->lcand->transport_id &&
                 pj_sockaddr_cmp(&c->lcand->base_addr,
                                 &vc->lcand->base_addr) == 0)
@@ -3713,7 +3712,10 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
         /* Ticket #1891: apply additional check as there may be a shared
          * mapped address for different base/local addresses.
          */
-        if (pj_sockaddr_cmp(&xaddr->sockaddr, &ice->lcand[i].addr) == 0 &&
+        if (ice->lcand[i].comp_id == check->lcand->comp_id &&
+            ice->lcand[i].transport == check->lcand->transport &&
+            ice->lcand[i].transport_id == check->lcand->transport_id &&
+            pj_sockaddr_cmp(&xaddr->sockaddr, &ice->lcand[i].addr) == 0 &&
             pj_sockaddr_cmp(&check->lcand->base_addr,
                             &ice->lcand[i].base_addr) == 0)
         {
@@ -3807,9 +3809,7 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
                                       &check->lcand->base_addr,
                                       &check->lcand->base_addr,
                                       pj_sockaddr_get_len(&xaddr->sockaddr),
-                                      &cand_id,
-                                      check->rcand->transport == PJ_CAND_UDP ?
-                                      PJ_CAND_UDP : PJ_CAND_TCP_PASSIVE);
+                                      &cand_id, check->lcand->transport);
         // Note: for IPv6, pj_ice_sess_add_cand can return SUCCESS
         // without adding any candidates if the candidate is
         // deprecated (because the ICE MUST NOT fail)
@@ -4143,7 +4143,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
 {
     pj_ice_sess_comp *comp;
     pj_ice_sess_cand *lcand = NULL;
-    pj_ice_sess_cand *rcand;
+    pj_ice_sess_cand *rcand = NULL;
     unsigned i;
 
     /* Check if ICE has been completed */
@@ -4155,12 +4155,60 @@ static void handle_incoming_check(pj_ice_sess *ice,
 
     comp = find_comp(ice, rcheck->comp_id);
 
+    /* The checklist may still be empty during trickle ICE. A new
+     * incoming TCP connection belongs to the passive listener.
+     */
+    for (i=0; i<ice->lcand_cnt; ++i) {
+        pj_ice_sess_cand *c = &ice->lcand[i];
+        if (c->comp_id != rcheck->comp_id ||
+            c->transport_id != rcheck->transport_id)
+        {
+            continue;
+        }
+        if (!lcand ||
+            (c->transport == PJ_CAND_TCP_PASSIVE &&
+             lcand->transport != PJ_CAND_TCP_PASSIVE) ||
+            (c->transport == lcand->transport && c->prio > lcand->prio))
+        {
+            lcand = c;
+        }
+    }
+    if (!lcand) {
+        LOG4((ice->obj_name,
+              "Received Binding request but no local candidate is found!"));
+        return;
+    }
+
+    /* Active and passive candidates can share a TCP transport. Prefer
+     * the existing path over a higher-priority PRFLX learned on it.
+     */
+    if (lcand->transport != PJ_CAND_UDP) {
+        for (i=0; i<ice->clist.count; ++i) {
+            pj_ice_sess_check *c = &ice->clist.checks[i];
+            if (c->lcand->comp_id == rcheck->comp_id &&
+                c->lcand->transport_id == rcheck->transport_id &&
+                (c->state == PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS ||
+                 c->state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED ||
+                 c->nominating) &&
+                pj_sockaddr_cmp(&c->rcand->addr, &rcheck->src_addr) == 0)
+            {
+                lcand = c->lcand;
+                rcand = c->rcand;
+                break;
+            }
+        }
+    }
+
     /* Find remote candidate based on the source transport address of
      * the request.
      */
-    for (i=0; i<ice->rcand_cnt; ++i) {
-        if (pj_sockaddr_cmp(&rcheck->src_addr, &ice->rcand[i].addr)==0)
-            break;
+    for (i=0; !rcand && i<ice->rcand_cnt; ++i) {
+        if (ice->rcand[i].comp_id == rcheck->comp_id &&
+            ice->rcand[i].transport == peer_transport(lcand->transport) &&
+            pj_sockaddr_cmp(&rcheck->src_addr, &ice->rcand[i].addr)==0)
+        {
+            rcand = &ice->rcand[i];
+        }
     }
 
     /* 7.2.1.3.  Learning Peer Reflexive Candidates
@@ -4168,7 +4216,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
      * existing remote candidates, it represents a new peer reflexive remote
      * candidate.
      */
-    if (i == ice->rcand_cnt) {
+    if (!rcand) {
         char raddr[PJ_INET6_ADDRSTRLEN];
         void *p;
 
@@ -4182,6 +4230,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
         rcand = &ice->rcand[ice->rcand_cnt++];
         rcand->comp_id = (pj_uint8_t)rcheck->comp_id;
         rcand->type = PJ_ICE_CAND_TYPE_PRFLX;
+        rcand->transport = peer_transport(lcand->transport);
         rcand->prio = rcheck->priority;
         pj_sockaddr_cp(&rcand->addr, &rcheck->src_addr);
 
@@ -4194,36 +4243,6 @@ static void handle_incoming_check(pj_ice_sess *ice,
               "Added new remote candidate from the request: %s:%d",
               pj_sockaddr_print(&rcand->addr, raddr, sizeof(raddr), 2),
               pj_sockaddr_get_port(&rcand->addr)));
-
-    } else {
-        /* Remote candidate found */
-        rcand = &ice->rcand[i];
-    }
-
-    /* Find a local candidate with matching component ID and transport ID.
-     * We search in ice->lcand (all known local candidates) rather than
-     * the checklist, because the checklist may be empty if no remote
-     * candidates have been received yet (e.g., trickle ICE with no
-     * candidates sent). This allows us to process incoming binding requests
-     * and create triggered checks even with an empty checklist.
-     */
-    for (i=0; i<ice->lcand_cnt; ++i) {
-        pj_ice_sess_cand *c = &ice->lcand[i];
-        if (c->comp_id == rcheck->comp_id &&
-            c->transport_id == rcheck->transport_id)
-        {
-            /* Prefer higher priority candidate */
-            if (lcand == NULL || c->prio > lcand->prio)
-                lcand = c;
-        }
-    }
-    if (lcand == NULL) {
-        /* Should not happen, but just in case remote is sending a
-         * Binding request for a component which it doesn't have.
-         */
-        LOG4((ice->obj_name,
-             "Received Binding request but no local candidate is found!"));
-        return;
     }
 
     /*
