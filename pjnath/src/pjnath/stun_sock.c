@@ -216,6 +216,7 @@ static void start_ka_timer(pj_stun_sock *stun_sock);
 static void ka_timer_cb(pj_timer_heap_t *th, pj_timer_entry *te);
 
 
+#if PJ_HAS_TCP
 static pj_bool_t on_stun_sock_accept(pj_activesock_t *asock,
                                      pj_sock_t newsock,
                                      const pj_sockaddr_t *src_addr,
@@ -224,6 +225,7 @@ static pj_bool_t on_stun_sock_accept(pj_activesock_t *asock,
 static pj_bool_t on_connect_complete(pj_activesock_t *asock,
 				     pj_status_t status);
 static void close_outgoing(outgoing_sock *os);
+#endif
 
 /* Notify application that session has failed */
 static pj_bool_t sess_fail(pj_stun_sock *stun_sock,
@@ -449,8 +451,12 @@ PJ_DEF(pj_status_t) pj_stun_sock_create( pj_stun_config *stun_cfg,
     PJ_ASSERT_RETURN(af==pj_AF_INET()||af==pj_AF_INET6(), PJ_EAFNOTSUP);
     PJ_ASSERT_RETURN(!cfg || pj_stun_sock_cfg_is_valid(cfg), PJ_EINVAL);
     PJ_ASSERT_RETURN(cb->on_status, PJ_EINVAL);
-    PJ_ASSERT_RETURN(conn_type != PJ_STUN_TP_TCP || PJ_HAS_TCP, PJ_EINVAL);
     *p_stun_sock = NULL;
+    if (conn_type != PJ_STUN_TP_UDP &&
+        (conn_type != PJ_STUN_TP_TCP || !PJ_HAS_TCP))
+    {
+        return PJ_ENOTSUP;
+    }
 
     status = pj_stun_config_check_valid(stun_cfg);
     if (status != PJ_SUCCESS)
@@ -948,6 +954,7 @@ PJ_DEF(pj_status_t) pj_stun_sock_destroy(pj_stun_sock *stun_sock)
         stun_sock->sock_fd = PJ_INVALID_SOCKET;
     }
 
+#if PJ_HAS_TCP
     for (int i = 0; i <= stun_sock->incoming_nb ; ++i) {
 	if (stun_sock->incoming_socks[i].sock != NULL) {
 	    stun_sock->incoming_socks[i].fd = PJ_INVALID_SOCKET;
@@ -967,6 +974,7 @@ PJ_DEF(pj_status_t) pj_stun_sock_destroy(pj_stun_sock *stun_sock)
 	    stun_sock->outgoing_socks[i].fd = PJ_INVALID_SOCKET;
 	}
     }
+#endif
 
     if (stun_sock->stun_sess) {
         pj_stun_session_destroy(stun_sock->stun_sess);

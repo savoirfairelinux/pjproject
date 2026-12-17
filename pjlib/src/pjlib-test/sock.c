@@ -476,6 +476,7 @@ static int simple_sock_test(void)
 }
 
 
+#if PJ_HAS_TCP
 /*
  * Verify that pj_sock_socket() actually applies the options it is meant to.
  * These were once set on POSIX only, and the Windows half was lost in a
@@ -572,6 +573,7 @@ static int stream_sockopt_test(void)
     pj_sock_close(sock);
     return ret;
 }
+#endif  /* PJ_HAS_TCP */
 
 
 static int send_recv_test(int sock_type,
@@ -1106,9 +1108,11 @@ int sock_test()
     if (rc != 0)
         return rc;
 
+#if PJ_HAS_TCP
     rc = stream_sockopt_test();
     if (rc != 0)
         return rc;
+#endif
 
     rc = ioctl_test();
     if (rc != 0)
