@@ -2955,7 +2955,36 @@ struct tcp_connect_results
 {
     unsigned connected;
     pj_status_t error;
+    unsigned received;
+    unsigned sent;
+    pj_sockaddr peer;
 };
+
+static pj_bool_t tcp_test_rx(pj_stun_sock *sock, void *pkt, unsigned len,
+                             const pj_sockaddr_t *peer, unsigned addr_len)
+{
+    struct tcp_connect_results *r = pj_stun_sock_get_user_data(sock);
+    PJ_UNUSED_ARG(addr_len);
+    if (len != 8 || r->received >= 3 ||
+        ((pj_uint8_t*)pkt)[0] != r->received+1 ||
+        ((pj_uint8_t*)pkt)[7] != r->received+1)
+    {
+        r->error = PJ_EINVAL;
+    }
+    ++r->received;
+    pj_sockaddr_cp(&r->peer, peer);
+    return PJ_TRUE;
+}
+
+static pj_bool_t tcp_test_sent(pj_stun_sock *sock, pj_ioqueue_op_key_t *key,
+                               pj_ssize_t sent)
+{
+    struct tcp_connect_results *r = pj_stun_sock_get_user_data(sock);
+    if (sent != 8 || key)
+        r->error = PJ_EINVAL;
+    ++r->sent;
+    return PJ_TRUE;
+}
 
 static pj_bool_t tcp_test_on_status(pj_stun_sock *sock, pj_stun_sock_op op,
                                     pj_status_t status)
@@ -2990,7 +3019,9 @@ static int tcp_same_path_run(void)
     pj_stun_sock_cb cb;
     pj_stun_sock_info info;
     ice_tcp_path path;
-    struct tcp_connect_results results = {0, PJ_SUCCESS};
+    struct tcp_connect_results results = {0};
+    unsigned expected_sent = 0;
+    unsigned listener_pools;
     pj_str_t loop = pj_str((char*)"127.0.0.1");
     unsigned i;
     int rc = 0;
@@ -3000,16 +3031,23 @@ static int tcp_same_path_run(void)
     pj_stun_sock_cfg_default(&cfg);
     pj_bzero(&cb, sizeof(cb));
     cb.on_status = &tcp_test_on_status;
+    cb.on_rx_data = &tcp_test_rx;
+    cb.on_data_sent = &tcp_test_sent;
     if (pj_sockaddr_init(pj_AF_INET(), &cfg.bound_addr, &loop, 0) ||
         pj_stun_sock_create(&app.stun_cfg, "tcp-listener", pj_AF_INET(),
-                            PJ_STUN_TP_TCP, &cb, &cfg, NULL, &listener) ||
-        pj_stun_sock_get_info(listener, &info) ||
-        pj_stun_sock_create(&app.stun_cfg, "tcp-client", pj_AF_INET(),
+                            PJ_STUN_TP_TCP, &cb, &cfg, &results, &listener) ||
+        pj_stun_sock_get_info(listener, &info))
+    {
+        rc = -11; goto done;
+    }
+    listener_pools = (unsigned)app.cp.used_count;
+    if (pj_stun_sock_create(&app.stun_cfg, "tcp-client", pj_AF_INET(),
                             PJ_STUN_TP_TCP, &cb, &cfg, &results, &client))
     {
         rc = -11; goto done;
     }
     pj_bzero(&path, sizeof(path));
+    ice_tcp_frame_stun(client);
     path.base = cfg.bound_addr;
     path.notify = &tcp_test_notify;
     for (i=0; i<2; ++i) {
@@ -3027,8 +3065,37 @@ static int tcp_same_path_run(void)
             rc = -13; goto done;
         }
     }
-    if (results.error || results.connected != 3)
-        rc = -14;
+    if (results.error || results.connected != 3) {
+        rc = -14; goto done;
+    }
+    /* With fast-track disabled, all three writes are pending at once. */
+    for (i=1; i<=3; ++i) {
+        pj_uint8_t bytes[8];
+        pj_status_t status;
+        pj_memset(bytes, (int)i, sizeof(bytes));
+        status = pj_stun_sock_sendto2(client, i == 2, bytes, sizeof(bytes),
+                                      0, &info.bound_addr,
+                                      pj_sockaddr_get_len(&info.bound_addr));
+        if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+            rc = -15; goto done;
+        }
+        if (i == 2 && status == PJ_EPENDING)
+            ++expected_sent;
+    }
+    for (i=0; i<100 && (results.received < 3 ||
+                        results.sent < expected_sent); ++i)
+        poll_events(&app.stun_cfg, 20, PJ_FALSE);
+    if (results.error || results.received != 3 ||
+        results.sent != expected_sent)
+    {
+        rc = -16; goto done;
+    }
+    pj_stun_sock_destroy(client);
+    client = NULL;
+    for (i=0; i<100 && app.cp.used_count > listener_pools; ++i)
+        poll_events(&app.stun_cfg, 20, PJ_FALSE);
+    if (pj_stun_sock_close(listener, &results.peer) != PJ_ENOTFOUND)
+        rc = -17;
 
 done:
     if (client) pj_stun_sock_destroy(client);

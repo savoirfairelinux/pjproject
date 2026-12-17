@@ -647,6 +647,10 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
                                       &comp->stun[idx].sock);
         if (status != PJ_SUCCESS)
             return status;
+#if PJ_HAS_TCP
+        if (nat_cfg->conn_type == PJ_STUN_TP_TCP)
+            ice_tcp_frame_stun(comp->stun[idx].sock);
+#endif
 
         if (cand->transport == PJ_CAND_TCP_ACTIVE) {
             pj_stun_sock_info info;
@@ -748,6 +752,10 @@ static pj_status_t add_stun_and_host(pj_ice_strans *ice_st,
                                  sock_cfg, data, &comp->stun[idx].sock);
     if (status != PJ_SUCCESS)
         return status;
+#if PJ_HAS_TCP
+    if (stun_cfg->conn_type == PJ_STUN_TP_TCP)
+        ice_tcp_frame_stun(comp->stun[idx].sock);
+#endif
 
     /* Start STUN Binding resolution and add srflx candidate only if server
      * is set. When any error occur during STUN Binding resolution, let's
@@ -2149,7 +2157,8 @@ static pj_status_t send_data(pj_ice_strans *ice_st,
     }
 
     def_cand = &comp->cand_list[comp->default_cand];
-    pj_bool_t add_header = def_cand->transport != PJ_CAND_UDP;
+    pj_bool_t add_header = def_cand->transport != PJ_CAND_UDP &&
+                           def_cand->type == PJ_ICE_CAND_TYPE_RELAYED;
     /* If ICE is available, send data with ICE. If ICE nego is not completed
      * yet, use the default candidate until a valid pair exists. Never
      * redirect a failed send on a valid path to the SDP destination.
@@ -2570,10 +2579,8 @@ static pj_status_t ice_tx_pkt(pj_ice_sess *ice,
                tp_typ));
 
     /* TCP, add header */
-    if ((tp_typ == TP_STUN &&
-         ice_st->cfg.stun_tp[tp_idx].conn_type == PJ_STUN_TP_TCP) ||
-        (tp_typ == TP_TURN && ice_st->cfg.turn_tp[tp_idx].alloc_param.peer_conn_type ==
-         PJ_TURN_TP_TCP)) {
+    if (tp_typ == TP_TURN &&
+        ice_st->cfg.turn_tp[tp_idx].alloc_param.peer_conn_type == PJ_TURN_TP_TCP) {
 	/*
 	 * RFC6544 ICE requires an agent to demultiplex STUN and
 	 * application-layer traffic, since they appear on the same port.  This
@@ -2804,14 +2811,15 @@ static pj_status_t ice_close_remaining_tcp(pj_ice_sess *ice)
  */
 static pj_bool_t on_data_sent(pj_ice_strans *ice_st, pj_ssize_t sent)
 {
-    if (ice_st->destroy_req || !ice_st->is_pending)
+    if (ice_st->destroy_req || (ice_st->num_buf && !ice_st->is_pending))
         return PJ_TRUE;
 
     if (ice_st->call_send_cb && ice_st->cb.on_data_sent) {
         (*ice_st->cb.on_data_sent)(ice_st, sent);
     }
 
-    check_pending_send(ice_st);
+    if (ice_st->num_buf)
+        check_pending_send(ice_st);
 
     return PJ_TRUE;
 }
