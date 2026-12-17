@@ -2334,35 +2334,27 @@ static int get_check_foundation_idx(pj_ice_sess *ice,
     return -1;
 }
 
-/* Discard a pair check with Failed state or lowest prio (as long as lower
- * than prio_lower_than.
+/* Find the first failed check, otherwise the last check in sort order.
+ * Pair generation sorts once after all additions, not on every overflow.
  */
-static int discard_check(pj_ice_sess *ice, pj_ice_sess_checklist *clist,
-                         const pj_timestamp *prio_lower_than)
+static unsigned find_discard_check(const pj_ice_sess_checklist *clist)
 {
-    /* Discard any Failed check */
-    unsigned k;
+    unsigned k, lowest = 0;
+
     for (k=0; k < clist->count; ++k) {
-        if (clist->checks[k].state==PJ_ICE_SESS_CHECK_STATE_FAILED) {
-            remove_check(ice, clist, k, "too many, drop Failed");
-            return 1;
+        const pj_ice_sess_check *c = &clist->checks[k];
+        const pj_ice_sess_check *low = &clist->checks[lowest];
+        int cmp;
+
+        if (c->state == PJ_ICE_SESS_CHECK_STATE_FAILED)
+            return k;
+
+        cmp = CMP_CHECK_STATE(c, low);
+        if (cmp < 0 || (cmp == 0 && CMP_CHECK_PRIO(c, low) <= 0)) {
+            lowest = k;
         }
     }
-
-    /* If none, discard the lowest prio */
-    /* Re-sort before discarding the last */
-    sort_checklist(ice, clist);
-    /* Succeeded checks are still needed for regular nomination. */
-    if (clist->checks[k-1].state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED)
-        return 0;
-    if (!prio_lower_than ||
-        pj_cmp_timestamp(&clist->checks[k-1].prio, prio_lower_than) < 0)
-    {
-        remove_check(ice, clist, k-1, "too many, drop low-prio");
-        return 1;
-    }
-
-    return 0;
+    return lowest;
 }
 
 
@@ -2406,6 +2398,7 @@ static pj_status_t add_rcand_and_update_checklist(
 {
     pj_ice_sess_checklist *clist;
     unsigned i, j, new_pair = 0;
+    unsigned discard = PJ_ICE_MAX_CHECKS;
     pj_status_t status;
 
     /* Save remote candidates */
@@ -2472,6 +2465,7 @@ static pj_status_t add_rcand_and_update_checklist(
             pj_ice_sess_cand *lcand = &ice->lcand[i];
             pj_ice_sess_cand *rcand = &ice->rcand[j];
             pj_ice_sess_check *chk = NULL;
+            pj_timestamp prio;
 
             /* A local candidate is paired with a remote candidate if
              * and only if the two candidates have the same component ID
@@ -2484,10 +2478,22 @@ static pj_status_t add_rcand_and_update_checklist(
                 continue;
             }
 
+            prio = CALC_CHECK_PRIO(ice, lcand, rcand);
             if (clist->count >= PJ_ICE_MAX_CHECKS) {
-                pj_timestamp max_prio = CALC_CHECK_PRIO(ice, lcand, rcand);
-                if (discard_check(ice, clist, &max_prio) == 0)
+                const pj_ice_sess_check *low;
+
+                /* Reuse the minimum until the checklist changes. */
+                if (discard == PJ_ICE_MAX_CHECKS)
+                    discard = find_discard_check(clist);
+                low = &clist->checks[discard];
+                if (low->state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED ||
+                    (low->state != PJ_ICE_SESS_CHECK_STATE_FAILED &&
+                     pj_cmp_timestamp(&low->prio, &prio) >= 0))
+                {
                     continue;
+                }
+                remove_check(ice, clist, discard, "too many checks");
+                discard = PJ_ICE_MAX_CHECKS;
             }
 #if 0
             /* Trickle ICE:
@@ -2514,7 +2520,7 @@ static pj_status_t add_rcand_and_update_checklist(
             chk = &clist->checks[clist->count];
             chk->lcand = lcand;
             chk->rcand = rcand;
-            chk->prio = CALC_CHECK_PRIO(ice, lcand, rcand);
+            chk->prio = prio;
             chk->state = PJ_ICE_SESS_CHECK_STATE_FROZEN;
             chk->tdata = NULL;
             chk->nominating = PJ_FALSE;

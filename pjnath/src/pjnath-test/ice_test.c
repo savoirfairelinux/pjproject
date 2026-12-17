@@ -3779,6 +3779,86 @@ static pj_status_t vfull_run(struct vfull_test *t, pj_timer_heap_t *heap)
     return t->completed ? PJ_SUCCESS : PJ_ETIMEDOUT;
 }
 
+/* Time only pair generation, not session creation or connectivity checks. */
+static int checklist_saturation_test(app_sess_t *app)
+{
+    unsigned nlocal = PJ_MIN(16, PJ_MIN(PJ_ICE_MAX_CHECKS, PJ_ICE_MAX_CAND));
+    unsigned full = PJ_ICE_MAX_CHECKS / nlocal;
+    unsigned extra = PJ_MAX(1, full / 4);
+    unsigned best[2] = {~0u, ~0u};
+    unsigned i, trial;
+    pj_ice_sess_cand *remote;
+    pj_ice_sess *ice = NULL;
+    pj_ice_sess_cb cb;
+    pj_sockaddr addr;
+    pj_str_t ip = pj_str((char*)"127.0.0.1");
+    pj_str_t fnd = pj_str((char*)"local");
+    pj_str_t ufrag = pj_str((char*)"remote");
+    int rc = -30;
+
+    if (full + extra > PJ_ICE_MAX_CAND)
+        return 0;
+
+    pj_bzero(&cb, sizeof(cb));
+    if (pj_sockaddr_init(pj_AF_INET(), &addr, &ip, 0))
+        return rc;
+    remote = (pj_ice_sess_cand*)pj_pool_alloc(app->pool,
+                                          (full + extra) * sizeof(*remote));
+    for (i=0; i<full+extra; ++i) {
+        if (pj_sockaddr_set_port(&addr, (pj_uint16_t)(34000+i)))
+            return rc;
+        wvp_init_rcand(&remote[i], &addr);
+        /* Higher priorities arrive last and must displace earlier pairs. */
+        remote[i].prio = i+1;
+    }
+
+    for (trial=0; trial<6; ++trial) {
+        unsigned over = trial % 2, nremote = full + over * extra;
+        pj_timestamp start, end;
+        unsigned elapsed;
+
+        if (pj_ice_sess_create(&app->stun_cfg, "saturation",
+                               PJ_ICE_SESS_ROLE_CONTROLLING, 1, &cb,
+                               NULL, NULL, NULL, &ice))
+            return rc;
+        for (i=0; i<nlocal; ++i) {
+            if (pj_sockaddr_set_port(&addr, (pj_uint16_t)(33000+i)) ||
+                pj_ice_sess_add_cand(ice, 1, WVP_TP_ID, PJ_ICE_CAND_TYPE_HOST,
+                                     (pj_uint16_t)(65535-i), &fnd, &addr,
+                                     &addr, NULL, pj_sockaddr_get_len(&addr),
+                                     NULL, PJ_CAND_UDP))
+            {
+                goto done;
+            }
+        }
+        if (pj_get_timestamp(&start) ||
+            pj_ice_sess_create_check_list(ice, &ufrag, &ice->rx_pass,
+                                          nremote, remote) ||
+            pj_get_timestamp(&end))
+        {
+            goto done;
+        }
+        elapsed = pj_elapsed_usec(&start, &end);
+        best[over] = PJ_MIN(best[over], elapsed);
+        if (ice->clist.count != PJ_MIN(PJ_ICE_MAX_CHECKS, nlocal*nremote))
+            goto done;
+        for (i=0; i<ice->clist.count; ++i) {
+            if (ice->clist.checks[i].rcand->prio != nremote - i/nlocal)
+                goto done;
+        }
+        pj_ice_sess_destroy(ice);
+        ice = NULL;
+    }
+
+    PJ_LOG(3,(THIS_FILE, "Checklist %ux%u: %u us; %ux%u: %u us", nlocal,
+              full, best[0], nlocal, full+extra, best[1]));
+    /* Best of three and ample slack for logging and slow CI machines. */
+    rc = best[1] > 20 * best[0] + 1000 ? -31 : 0;
+done:
+    if (ice) pj_ice_sess_destroy(ice);
+    return rc;
+}
+
 int ice_valid_list_full_test(void)
 {
     app_sess_t app_sess;
@@ -3807,6 +3887,10 @@ int ice_valid_list_full_test(void)
     }
 
     t = PJ_POOL_ZALLOC_T(app_sess.pool, struct vfull_test);
+    rc = checklist_saturation_test(&app_sess);
+    if (rc)
+        goto on_return;
+
     t->pool = app_sess.pool;
     pj_list_init(&t->txq);
     rcand = (pj_ice_sess_cand*)pj_pool_alloc(
