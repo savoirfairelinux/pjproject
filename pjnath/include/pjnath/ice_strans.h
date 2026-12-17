@@ -1046,7 +1046,9 @@ pj_ice_strans_get_valid_pair(const pj_ice_strans *ice_st,
  * case, the ICE stream transport will maintain the internal sockets and
  * continue to send STUN keep-alive packets and TURN Refresh request to 
  * keep the NAT binding/TURN allocation open and to detect change in STUN
- * mapped address.
+ * mapped address. TCP peer connections are closed. Queued media that
+ * has not been sent is cancelled with PJ_ECANCELLED; the cancellation
+ * callbacks run after the session reset.
  *
  * If application does not want to reuse the ICE stream transport for
  * subsequent calls, it must call #pj_ice_strans_destroy() to destroy the

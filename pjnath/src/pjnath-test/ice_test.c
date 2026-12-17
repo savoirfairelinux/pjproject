@@ -88,6 +88,9 @@ struct ice_ept
 
     /* Trickle ICE */
     pj_bool_t            last_cand; /* Got last candidate?      */
+    unsigned             tx_count;
+    unsigned             cancelled;
+    pj_bool_t            tx_error;
 };
 
 /* Session param */
@@ -530,6 +533,151 @@ int ice_turn_transport_test(void)
     return rc;
 }
 
+static void restart_on_sent(pj_ice_strans *ice, pj_ssize_t sent)
+{
+    struct ice_ept *ep = pj_ice_strans_get_user_data(ice);
+    if (sent == 4) {
+        ++ep->tx_count;
+    } else if (sent == -PJ_ECANCELLED &&
+               pj_ice_strans_get_state(ice) == PJ_ICE_STRANS_STATE_INIT)
+    {
+        ++ep->cancelled;
+    } else {
+        ep->tx_error = PJ_TRUE;
+    }
+}
+
+int ice_tcp_restart_test(void)
+{
+    app_sess_t app;
+    pj_ice_strans_cfg cfg;
+    pj_ice_strans_cb cb;
+    struct ice_ept ep[2];
+    pj_ice_sess_cand remote[2];
+    pj_str_t loop = pj_str((char*)"127.0.0.1");
+    unsigned i, round;
+    unsigned pending[2] = {0, 0};
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -10;
+    pj_bzero(ep, sizeof(ep));
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_rx_data = &ice_on_rx_data;
+    cb.on_ice_complete = &ice_on_ice_complete;
+    cb.on_data_sent = &restart_on_sent;
+    pj_ice_strans_cfg_default(&cfg);
+    cfg.stun_cfg = app.stun_cfg;
+    cfg.stun.loop_addr = PJ_TRUE;
+    cfg.stun.conn_type = PJ_STUN_TP_TCP;
+    cfg.opt.aggressive = PJ_FALSE;
+    cfg.opt.trickle = PJ_ICE_SESS_TRICKLE_FULL;
+    cfg.opt.nominated_check_delay = 0;
+    if (pj_sockaddr_init(pj_AF_INET(), &cfg.stun.cfg.bound_addr, &loop, 0)) {
+        rc = -11; goto done;
+    }
+    for (i=0; i<2; ++i) {
+        if (i == 1)
+            cfg.num_send_buf = 0;
+        if (pj_ice_strans_create("restart", &cfg, 1, &ep[i], &cb, &ep[i].ice)) {
+            rc = -12; goto done;
+        }
+    }
+    for (round=0; round<2; ++round) {
+        for (i=0; i<2; ++i) {
+            pj_ice_sess_cand c[2];
+            unsigned j, cnt = PJ_ARRAY_SIZE(c);
+            pj_ice_cand_transport type = i ? PJ_CAND_TCP_PASSIVE :
+                                             PJ_CAND_TCP_ACTIVE;
+            ep[i].result.nego_status = PJ_EPENDING;
+            if (pj_ice_strans_init_ice(ep[i].ice, i ?
+                    PJ_ICE_SESS_ROLE_CONTROLLED : PJ_ICE_SESS_ROLE_CONTROLLING,
+                    NULL, NULL) ||
+                pj_ice_strans_get_ufrag_pwd(ep[i].ice, &ep[i].ufrag,
+                                             &ep[i].pass, NULL, NULL) ||
+                pj_ice_strans_enum_cands(ep[i].ice, 1, &cnt, c))
+            {
+                rc = -13; goto done;
+            }
+            for (j=0; j<cnt && c[j].transport != type; ++j)
+                ;
+            if (j == cnt) {
+                rc = -14; goto done;
+            }
+            remote[i] = c[j];
+        }
+        for (i=0; i<2; ++i) {
+            struct ice_ept *other = &ep[1-i];
+            /* End gathering explicitly on the first call. On restart,
+             * trickle the only candidate after starting with an empty list.
+             */
+            if (pj_ice_strans_start_ice(ep[i].ice, &other->ufrag, &other->pass,
+                                        !round, &remote[1-i]) ||
+                pj_ice_strans_update_check_list(ep[i].ice, &other->ufrag,
+                                                &other->pass, round,
+                                                &remote[1-i], !round))
+            {
+                rc = -15; goto done;
+            }
+        }
+        for (i=0; i<500 && (ep[0].result.nego_status == PJ_EPENDING ||
+                            ep[1].result.nego_status == PJ_EPENDING); ++i)
+            poll_events(&app.stun_cfg, 20, PJ_FALSE);
+        if (ep[0].result.nego_status || ep[1].result.nego_status) {
+            rc = -16; goto done;
+        }
+        for (i=0; i<2; ++i) {
+            pj_status_t status = pj_ice_strans_sendto2(ep[i].ice, 1, "data", 4,
+                                      &remote[1-i].addr,
+                                      pj_sockaddr_get_len(&remote[1-i].addr));
+            if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+                rc = -17; goto done;
+            }
+            if (status == PJ_EPENDING)
+                ++pending[i];
+        }
+        for (i=0; i<100 && (ep[0].result.rx_cnt[1] <= round ||
+                            ep[1].result.rx_cnt[1] <= round ||
+                            ep[0].tx_count < pending[0] ||
+                            ep[1].tx_count < pending[1]); ++i)
+            poll_events(&app.stun_cfg, 20, PJ_FALSE);
+#if !PJ_IOQUEUE_FAST_TRACK
+        /* Stop with one frame on the wire and one still in the ICE queue. */
+        for (i=0; i<2; ++i) {
+            if (pj_ice_strans_sendto2(ep[0].ice, 1, "stop", 4,
+                                      &remote[1].addr,
+                                      pj_sockaddr_get_len(&remote[1].addr))
+                != PJ_EPENDING)
+            {
+                rc = -19; goto done;
+            }
+        }
+#endif
+        for (i=0; i<2; ++i) {
+            if (ep[i].result.rx_cnt[1] != round+1 ||
+                ep[i].tx_count != pending[i] ||
+                pj_ice_strans_stop_ice(ep[i].ice) || ep[i].tx_error)
+            {
+                rc = -18; goto done;
+            }
+        }
+#if !PJ_IOQUEUE_FAST_TRACK
+        if (ep[0].cancelled != 2*(round+1)) {
+            rc = -20; goto done;
+        }
+#endif
+        if (pj_timer_heap_count(app.stun_cfg.timer_heap) != 0) {
+            rc = -23; goto done;
+        }
+    }
+done:
+    for (i=0; i<2; ++i) {
+        if (ep[i].ice)
+            pj_ice_strans_destroy(ep[i].ice);
+    }
+    destroy_stun_config(&app);
+    return rc;
+}
 #endif
 
 #if !PJ_IOQUEUE_FAST_TRACK

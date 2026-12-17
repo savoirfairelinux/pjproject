@@ -254,6 +254,7 @@ static int test_inner(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, ice_default_send_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_wait_valid_pair_test, 0);
 #if PJ_HAS_TCP
+    UT_ADD_TEST(&test_app.ut_app, ice_tcp_restart_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_turn_transport_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_passive_tcp_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_tcp_connect_test, 0);

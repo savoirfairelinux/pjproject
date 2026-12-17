@@ -571,6 +571,8 @@ static void destroy_ice(pj_ice_sess *ice,
 
     pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap,
                                    &ice->timer_connect, TIMER_NONE);
+    pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap,
+                                   &ice->timer_end_of_cand, PJ_FALSE);
 
     for (i=0; i<ice->clist.count; ++i)
         fail_waiting_check(ice, i, PJ_ECANCELLED);
@@ -2373,7 +2375,7 @@ static void end_of_cand_ind_timer(pj_timer_heap_t *th,
 
     pj_grp_lock_acquire(ice->grp_lock);
 
-    if (ice->is_trickling && !ice->is_complete) {
+    if (!ice->is_destroying && ice->is_trickling && !ice->is_complete) {
         LOG5((ice->obj_name, "End-of-candidate timer timeout, any future "
                              "remote candidate update will be ignored"));
         ice->is_trickling = PJ_FALSE;

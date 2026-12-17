@@ -69,6 +69,7 @@ int turn_sock_test(void*);
 int ice_test(void*);
 int ice_send_queue_test(void);
 int ice_default_send_test(void);
+int ice_tcp_restart_test(void);
 int ice_turn_transport_test(void);
 int ice_conc_test(void);
 int trickle_ice_test(void);

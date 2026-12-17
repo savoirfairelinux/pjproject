@@ -113,7 +113,7 @@ static pj_status_t ice_wait_tcp_connection(pj_ice_sess *ice,
 
 static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice,
 					    unsigned check_id);
-static pj_status_t ice_close_remaining_tcp(pj_ice_sess *ice);
+static void close_tcp_peers(pj_ice_strans *ice_st, pj_bool_t keep_selected);
 #endif
 
 
@@ -244,6 +244,8 @@ struct pj_ice_strans
     unsigned                 buf_size;  /**< Buffer size.               */
     pending_send            *send_buf;  /**< Send buffers.              */
     pj_bool_t                is_pending;/**< Any pending send?          */
+    pj_bool_t                stopping;
+    unsigned                 cancelled_sends;
 
     pj_timer_entry           ka_timer;  /**< STUN keep-alive timer.     */
 
@@ -365,9 +367,40 @@ PJ_DEF(void) pj_ice_strans_cfg_copy( pj_pool_t *pool,
 }
 
 
-/*
- * Add or update TURN candidate.
- */
+static pj_ice_sess_cand *invalidate_relay(pj_ice_strans_comp *comp,
+                                           pj_uint8_t tp_id,
+                                           pj_status_t status)
+{
+    unsigned i, j;
+    for (i=0; i<comp->cand_cnt; ++i) {
+        pj_ice_sess_cand *relay = &comp->cand_list[i];
+        if (relay->transport_id != tp_id)
+            continue;
+        relay->status = status;
+        if (comp->default_cand != i)
+            return relay;
+        for (j=0; j<comp->cand_cnt; ++j) {
+            pj_ice_sess_cand *other = &comp->cand_list[j];
+            if (other->status != PJ_SUCCESS)
+                continue;
+            if (comp->default_cand == i ||
+                other->type == PJ_ICE_CAND_TYPE_SRFLX)
+            {
+                comp->default_cand = j;
+                if (other->type == PJ_ICE_CAND_TYPE_SRFLX &&
+                    (comp->ice_st->cfg.af == pj_AF_UNSPEC() ||
+                     other->base_addr.addr.sa_family == comp->ice_st->cfg.af))
+                {
+                    break;
+                }
+            }
+        }
+        return relay;
+    }
+    return NULL;
+}
+
+/* Add or update TURN candidate. */
 static pj_status_t add_update_turn(pj_ice_strans *ice_st,
                                    pj_ice_strans_comp *comp,
                                    unsigned idx,
@@ -379,7 +412,6 @@ static pj_status_t add_update_turn(pj_ice_strans *ice_st,
     unsigned comp_idx = comp->comp_id - 1;
     pj_turn_sock_cb turn_sock_cb;
     sock_user_data *data;
-    unsigned i;
     pj_bool_t new_cand = PJ_FALSE;
     pj_uint8_t tp_id;
     pj_status_t status;
@@ -388,39 +420,8 @@ static pj_status_t add_update_turn(pj_ice_strans *ice_st,
     if (turn_cfg->server.slen == 0)
         return PJ_SUCCESS;
 
-    /* Find relayed candidate in the component */
     tp_id = CREATE_TP_ID(TP_TURN, idx);
-    for (i=0; i<comp->cand_cnt; ++i) {
-        if (comp->cand_list[i].transport_id == tp_id) {
-            cand = &comp->cand_list[i];
-            break;
-        }
-    }
-
-    /* If candidate is found, invalidate it first */
-    if (cand) {
-        cand->status = PJ_EPENDING;
-
-        /* Also if this component's default candidate is set to relay,
-         * move it temporarily to something else.
-         */
-        if ((int)comp->default_cand == cand - comp->cand_list) {
-            /* Init to something */
-            comp->default_cand = 0;
-            /* Use srflx candidate as the default, if any */
-            for (i=0; i<comp->cand_cnt; ++i) {
-                if (comp->cand_list[i].type == PJ_ICE_CAND_TYPE_SRFLX) {
-                    comp->default_cand = i;
-                    if (ice_st->cfg.af == pj_AF_UNSPEC() ||
-                        comp->cand_list[i].base_addr.addr.sa_family ==
-                        ice_st->cfg.af)
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    cand = invalidate_relay(comp, tp_id, PJ_EPENDING);
 
     /* Init TURN socket */
     pj_bzero(&turn_sock_cb, sizeof(turn_sock_cb));
@@ -2043,6 +2044,8 @@ pj_ice_strans_get_valid_pair(const pj_ice_strans *ice_st,
  */
 PJ_DEF(pj_status_t) pj_ice_strans_stop_ice(pj_ice_strans *ice_st)
 {
+    unsigned cancelled = 0;
+
     PJ_ASSERT_RETURN(ice_st, PJ_EINVAL);
 
     /* Protect with group lock, since this may cause race condition with
@@ -2052,15 +2055,39 @@ PJ_DEF(pj_status_t) pj_ice_strans_stop_ice(pj_ice_strans *ice_st)
     pj_grp_lock_acquire(ice_st->grp_lock);
 
     if (ice_st->ice) {
+        /* Only the head has reached the transport. Don't let a completion
+         * (including cancellation on close) drain old data into a new ICE
+         * session. A pending UDP send still owns its head buffer.
+         */
+        if (ice_st->is_pending && ice_st->num_buf) {
+            unsigned n = ice_st->num_buf;
+            unsigned next = (ice_st->buf_idx+1) % n;
+            cancelled = (ice_st->empty_idx + n - next) % n;
+            ice_st->empty_idx = next;
+        }
+        ice_st->rem_cand_end = PJ_FALSE;
+        ice_st->stopping = PJ_TRUE;
         ice_st->ice_prev = ice_st->ice;
         ice_st->ice = NULL;
         pj_ice_sess_detach_grp_lock(ice_st->ice_prev, &ice_st->ice_prev_hndlr);
         pj_ice_sess_destroy(ice_st->ice_prev);
+#if PJ_HAS_TCP
+        close_tcp_peers(ice_st, PJ_FALSE);
+#endif
+        cancelled += ice_st->cancelled_sends;
+        ice_st->cancelled_sends = 0;
+        ice_st->stopping = PJ_FALSE;
     }
 
     ice_st->state = PJ_ICE_STRANS_STATE_INIT;
 
+    pj_grp_lock_add_ref(ice_st->grp_lock);
     pj_grp_lock_release(ice_st->grp_lock);
+    while (cancelled && ice_st->call_send_cb && ice_st->cb.on_data_sent) {
+        --cancelled;
+        ice_st->cb.on_data_sent(ice_st, -PJ_ECANCELLED);
+    }
+    pj_grp_lock_dec_ref(ice_st->grp_lock);
 
     return PJ_SUCCESS;
 }
@@ -2416,6 +2443,10 @@ static void on_ice_complete(pj_ice_sess *ice, pj_status_t status)
     PJ_TIME_VAL_SUB(t, ice_st->start_time);
     msec = (unsigned)PJ_TIME_VAL_MSEC(t);
 
+#if PJ_HAS_TCP
+    if (status == PJ_SUCCESS)
+        close_tcp_peers(ice_st, PJ_TRUE);
+#endif
     if (cb.on_ice_complete) {
         if (status != PJ_SUCCESS) {
             PJ_PERROR(4,(ice_st->obj_name, status,
@@ -2433,9 +2464,6 @@ static void on_ice_complete(pj_ice_sess *ice, pj_status_t status)
                       "ICE negotiation success after %ds:%03d",
                       msec/1000, msec%1000));
 
-#if PJ_HAS_TCP
-            ice_close_remaining_tcp(ice);
-#endif
             for (i=0; i<ice_st->comp_cnt; ++i) {
                 const pj_ice_sess_check *check;
                 pj_ice_strans_comp *comp = ice_st->comp[i];
@@ -2452,22 +2480,6 @@ static void on_ice_complete(pj_ice_sess *ice, pj_status_t status)
                             sizeof(lip), 3);
                     pj_sockaddr_print(&check->rcand->addr, rip,
                             sizeof(rip), 3);
-#if PJ_HAS_TCP
-                    int idx = -1;
-                    for (int i=0; i<ice_st->cfg.stun_tp_cnt; ++i) {
-                        if (ice_st->cfg.stun_tp[i].af ==
-                            check->rcand->addr.addr.sa_family)
-                        {
-                            idx = i;
-                            break;
-                        }
-                    }
-                    if (idx == -1) {
-                    PJ_LOG(4, (ice_st->obj_name,
-                        "Comp %d: No STUN sock found.",
-                        comp->comp_id));
-                    }
-#endif
                     if (tp_typ == TP_TURN && check->lcand->transport == PJ_CAND_UDP) {
                         /* Activate channel binding for the remote address
                         * for more efficient data transfer using TURN.
@@ -2704,46 +2716,43 @@ static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice, unsigned id)
                          PJ_FALSE);
 }
 
-static pj_status_t ice_close_remaining_tcp(pj_ice_sess *ice)
+static void close_tcp_peers(pj_ice_strans *ice_st, pj_bool_t keep_selected)
 {
-	for (int i = 0; i < ice->comp_cnt; i++) {
-		pj_ice_strans          *ice_st  = (pj_ice_strans *)ice->user_data;
-		pj_ice_strans_comp     *st_comp = ice_st->comp[i];
+    unsigned i, j;
 
-		const pj_ice_sess_check *valid_check = pj_ice_strans_get_valid_pair(ice_st, i + 1);
+    /* Gathered sockets and allocations outlive the ICE session. */
+    for (i=0; i<ice_st->comp_cnt; ++i) {
+        const pj_ice_sess_check *pair = keep_selected ?
+            pj_ice_strans_get_valid_pair(ice_st, i+1) : NULL;
 
-		if (!valid_check) {
-			continue;
-		}
-
-		if (valid_check->lcand->type != PJ_ICE_CAND_TYPE_RELAYED
-			&& valid_check->rcand->type != PJ_ICE_CAND_TYPE_RELAYED) {
-			// If we're not a turn session we can close it.
-			for (int j = 0; j < ice_st->cfg.turn_tp_cnt; ++j) {
-				if (st_comp->turn[j].sock) {
-					pj_turn_sock_destroy(st_comp->turn[j].sock);
-					st_comp->turn[j].sock = NULL;
-				}
-			}
-		}
-        for (unsigned j = 0; j < ice_st->cfg.stun_tp_cnt; ++j) {
-            pj_stun_sock *sock = st_comp->stun[j].sock;
-            if (!sock)
-                continue;
-            if (ice_st->cfg.stun_tp[j].af != valid_check->rcand->addr.addr.sa_family) {
-                st_comp->stun[j].sock = NULL;
-                pj_stun_sock_destroy(sock);
-            } else if (ice_st->cfg.stun_tp[j].conn_type == PJ_STUN_TP_TCP) {
-                pj_bool_t selected = valid_check->lcand->transport_id ==
-                                     CREATE_TP_ID(TP_STUN, j);
-                ice_tcp_close(sock, &valid_check->lcand->base_addr,
-                              selected ? &valid_check->rcand->addr : NULL,
-                              NULL, PJ_TRUE);
+        if (!keep_selected) {
+            for (j=0; j<ice_st->cfg.turn_tp_cnt; ++j) {
+                pj_turn_sock *turn = ice_st->comp[i]->turn[j].sock;
+                if (!turn)
+                    continue;
+                ice_turn_cancel_relay_writes(turn);
+                if (ice_st->cfg.turn_tp[j].alloc_param.peer_conn_type ==
+                    PJ_TURN_TP_TCP)
+                {
+                    ice_tcp_reset_turn(turn);
+                }
             }
         }
-	}
-
-    return PJ_SUCCESS;
+        for (j=0; j<ice_st->cfg.stun_tp_cnt; ++j) {
+            pj_stun_sock *sock = ice_st->comp[i]->stun[j].sock;
+            if (!sock || ice_st->cfg.stun_tp[j].conn_type != PJ_STUN_TP_TCP)
+                continue;
+            if (!keep_selected) {
+                ice_tcp_reset(sock);
+            } else if (pair && pair->lcand->transport_id ==
+                               CREATE_TP_ID(TP_STUN, j)) {
+                ice_tcp_close(sock, &pair->lcand->base_addr,
+                              &pair->rcand->addr, NULL, PJ_TRUE);
+            } else {
+                ice_tcp_close(sock, NULL, NULL, NULL, PJ_TRUE);
+            }
+        }
+    }
 }
 
 #endif
@@ -2755,6 +2764,12 @@ static pj_bool_t on_data_sent(pj_ice_strans *ice_st, pj_ssize_t sent)
 {
     if (ice_st->destroy_req || (ice_st->num_buf && !ice_st->is_pending))
         return PJ_TRUE;
+
+    if (ice_st->stopping && sent == -PJ_ECANCELLED) {
+        ++ice_st->cancelled_sends;
+        ice_st->is_pending = PJ_FALSE;
+        return PJ_TRUE;
+    }
 
     if (ice_st->call_send_cb && ice_st->cb.on_data_sent) {
         (*ice_st->cb.on_data_sent)(ice_st, sent);
@@ -3366,9 +3381,19 @@ static void turn_on_state(pj_turn_sock *turn_sock, pj_turn_state_t old_state,
 
         pj_turn_sock_get_info(turn_sock, &info);
 
-        /* Unregister ourself from the TURN relay */
-        pj_turn_sock_set_user_data(turn_sock, NULL);
+        /* A cancellation callback can immediately start another session. */
+        invalidate_relay(comp, data->transport_id,
+                         info.last_status ? info.last_status : PJ_ECANCELLED);
         comp->turn[tp_idx].sock = NULL;
+        ice_turn_cancel_relay_writes(turn_sock);
+        if (comp->ice_st->cfg.turn_tp[tp_idx].alloc_param.peer_conn_type ==
+            PJ_TURN_TP_TCP)
+        {
+            ice_tcp_reset_turn(turn_sock);
+        }
+        pj_turn_sock_set_user_data(turn_sock, NULL);
+        if (comp->ice_st->destroy_req)
+            goto on_return;
 
         /* Set session to fail on error. last_status PJ_SUCCESS means normal
          * deallocation, which should not trigger sess_fail as it may have
