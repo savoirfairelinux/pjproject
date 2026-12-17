@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -258,6 +258,7 @@ PJ_EXPORT_SYMBOL(PJ_SOCK_RAW)
 PJ_EXPORT_SYMBOL(PJ_SOCK_RDM)
 PJ_EXPORT_SYMBOL(PJ_SOL_SOCKET)
 PJ_EXPORT_SYMBOL(PJ_SOL_IP)
+PJ_EXPORT_SYMBOL(PJ_SO_KEEPALIVE)
 PJ_EXPORT_SYMBOL(PJ_TCP_KEEPIDLE)
 PJ_EXPORT_SYMBOL(PJ_TCP_KEEPINTVL)
 PJ_EXPORT_SYMBOL(PJ_TCP_KEEPCNT)

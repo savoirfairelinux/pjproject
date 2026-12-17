@@ -71,20 +71,22 @@ const pj_uint16_t PJ_SOL_IP     = 0;
 
 #if defined(TCP_KEEPIDLE)
 const pj_uint16_t PJ_TCP_KEEPIDLE = TCP_KEEPIDLE;
+#elif defined(TCP_KEEPALIVE)
+const pj_uint16_t PJ_TCP_KEEPIDLE = TCP_KEEPALIVE;
 #else
-const pj_uint16_t PJ_TCP_KEEPIDLE = 4;
+const pj_uint16_t PJ_TCP_KEEPIDLE = 0xFFFF;
 #endif
 
 #if defined(TCP_KEEPINTVL)
 const pj_uint16_t PJ_TCP_KEEPINTVL = TCP_KEEPINTVL;
 #else
-const pj_uint16_t PJ_TCP_KEEPINTVL = 5;
+const pj_uint16_t PJ_TCP_KEEPINTVL = 0xFFFF;
 #endif
 
 #if defined(TCP_KEEPCNT)
 const pj_uint16_t PJ_TCP_KEEPCNT = TCP_KEEPCNT;
 #else
-const pj_uint16_t PJ_TCP_KEEPCNT = 6;
+const pj_uint16_t PJ_TCP_KEEPCNT = 0xFFFF;
 #endif
 
 #if defined(SOL_TCP)
@@ -100,13 +102,7 @@ const pj_uint16_t PJ_SOL_TCP    = 6;
 #if defined(TCP_USER_TIMEOUT)
 const pj_uint16_t PJ_TCP_USER_TIMEOUT = TCP_USER_TIMEOUT;
 #else
-const pj_uint16_t PJ_TCP_USER_TIMEOUT = 18;
-#endif
-
-#if defined(SOL_KEEPALIVE)
-const pj_uint16_t PJ_SOL_KEEPALIVE = SOL_KEEPALIVE;
-#else
-const pj_uint16_t PJ_SOL_KEEPALIVE = 9;
+const pj_uint16_t PJ_TCP_USER_TIMEOUT = 0xFFFF;
 #endif
 
 #ifdef SOL_UDP
@@ -166,6 +162,7 @@ const pj_uint16_t PJ_IPTOS_MINCOST      = 0x02;
 const pj_uint16_t PJ_SO_TYPE    = SO_TYPE;
 const pj_uint16_t PJ_SO_RCVBUF  = SO_RCVBUF;
 const pj_uint16_t PJ_SO_SNDBUF  = SO_SNDBUF;
+const pj_uint16_t PJ_SO_KEEPALIVE = SO_KEEPALIVE;
 const pj_uint16_t PJ_TCP_NODELAY= TCP_NODELAY;
 const pj_uint16_t PJ_SO_REUSEADDR= SO_REUSEADDR;
 #ifdef SO_NOSIGPIPE

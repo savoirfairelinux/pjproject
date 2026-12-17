@@ -51,6 +51,11 @@
 #if !defined(TCP_KEEPIDLE) && defined(TCP_KEEPALIVE)
 #  define TCP_KEEPIDLE TCP_KEEPALIVE
 #endif
+/* Linux headers older than the kernel option, including older NDKs. */
+#if !defined(TCP_USER_TIMEOUT) && ((defined(PJ_LINUX) && PJ_LINUX) || \
+                                   (defined(PJ_ANDROID) && PJ_ANDROID))
+#  define TCP_USER_TIMEOUT 18
+#endif
 
 /*
  * Address families conversion.
@@ -213,11 +218,7 @@ const pj_uint16_t PJ_TCP_KEEPCNT = 0xFFFF;
 #endif
 #ifdef TCP_USER_TIMEOUT
 const pj_uint16_t PJ_TCP_USER_TIMEOUT = TCP_USER_TIMEOUT;
-#elif !defined(PJ_WIN32) && !defined(PJ_WIN64)
-/* Linux value, for toolchains whose headers predate the option. */
-const pj_uint16_t PJ_TCP_USER_TIMEOUT = 18;
 #else
-/* Windows has no equivalent optname; TCP_MAXRT is used instead. */
 const pj_uint16_t PJ_TCP_USER_TIMEOUT = 0xFFFF;
 #endif
 const pj_uint16_t PJ_SO_REUSEADDR= SO_REUSEADDR;
@@ -637,7 +638,7 @@ static void apply_stream_socket_options(pj_sock_t sock, int type)
      * minutes. Setting TCP_MAXRT to PJ_TCP_RETRANSMIT_TIMEOUT would raise
      * 19.2s to 30s and so delay detection rather than speed it up.
      */
-#if !defined(PJ_WIN32) && !defined(PJ_WIN64)
+#if defined(TCP_USER_TIMEOUT) && !defined(PJ_WIN32) && !defined(PJ_WIN64)
     set_tcp_opt(sock, pj_TCP_USER_TIMEOUT(), PJ_TCP_RETRANSMIT_TIMEOUT * 1000);
 #endif
 }

@@ -492,8 +492,7 @@ static int check_sockopt(pj_sock_t sock, int level, pj_uint16_t optname,
 
     rc = pj_sock_getsockopt(sock, (pj_uint16_t)level, optname, &val, &len);
     if (rc != PJ_SUCCESS) {
-        /* Only the granular keepalive options are allowed to be missing; a
-         * mandatory option that cannot be read back means it was never set. */
+        /* A mandatory option that cannot be read back was never set. */
         if (!optional) {
             app_perror("...error: unable to read back option", rc);
             PJ_LOG(1,("test", "....error: %s could not be read back", name));
@@ -546,6 +545,15 @@ static int stream_sockopt_test(void)
                                   PJ_TCP_KEEPALIVE_COUNT, "TCP_KEEPCNT",
                                   PJ_TRUE))
         ret = -60;
+#if !defined(PJ_WIN32) && !defined(PJ_WIN64)
+    if (ret == 0 && pj_TCP_USER_TIMEOUT() != 0xFFFF &&
+        check_sockopt(sock, pj_SOL_TCP(), pj_TCP_USER_TIMEOUT(),
+                      PJ_TCP_RETRANSMIT_TIMEOUT * 1000, "TCP_USER_TIMEOUT",
+                      PJ_TRUE))
+    {
+        ret = -65;
+    }
+#endif
 
     pj_sock_close(sock);
     if (ret != 0)

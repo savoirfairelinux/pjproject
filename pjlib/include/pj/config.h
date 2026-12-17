@@ -766,7 +766,8 @@
 
 /**
  * How long, in seconds, unacknowledged data may stay outstanding on a TCP
- * socket before the connection is dropped. Maps to TCP_USER_TIMEOUT.
+ * socket before the connection is dropped. Maps to TCP_USER_TIMEOUT
+ * where supported.
  *
  * Not applied on Windows, whose own default already expires sooner than this;
  * see apply_stream_socket_options() in sock_bsd.c.
