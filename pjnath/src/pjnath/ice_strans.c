@@ -92,7 +92,6 @@ static pj_uint8_t srflx_pref_table[PJ_ICE_CAND_TYPE_MAX] =
 
 /* ICE callbacks */
 static void        on_valid_pair(pj_ice_sess *ice);
-static void	       on_ice_destroy(pj_ice_sess *ice);
 static void        on_ice_complete(pj_ice_sess *ice, pj_status_t status);
 static pj_status_t ice_tx_pkt(pj_ice_sess *ice,
                               unsigned comp_id,
@@ -109,6 +108,7 @@ static void        ice_rx_data(pj_ice_sess *ice,
                                unsigned src_addr_len);
 
 #if PJ_HAS_TCP
+static void on_ice_destroy(pj_ice_sess *ice);
 static pj_status_t ice_wait_tcp_connection(pj_ice_sess *ice,
 					   unsigned check_id);
 
@@ -2411,14 +2411,16 @@ static void on_valid_pair(pj_ice_sess *ice)
     pj_grp_lock_dec_ref(ice_st->grp_lock);
 }
 
+#if PJ_HAS_TCP
 static void on_ice_destroy(pj_ice_sess *ice)
 {
     pj_ice_strans *ice_st = (pj_ice_strans*)ice->user_data;
 
     if (ice_st->cb.on_destroy) {
-	(*ice_st->cb.on_destroy)(ice_st);
+        (*ice_st->cb.on_destroy)(ice_st);
     }
 }
+#endif
 
 /*
  * Callback called by ICE session when ICE processing is complete, either
