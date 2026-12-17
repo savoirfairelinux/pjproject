@@ -1788,6 +1788,7 @@ struct wvp_sess
     pj_ice_sess     *ice;
     pj_ice_cand_transport transport;
     pj_sockaddr      addr;      /* This session's transport address.    */
+    const pj_sockaddr *mapped;  /* Advertise only this SRFLX if set.    */
     pj_str_t         ufrag;
     pj_str_t         pass;
     pj_bool_t        completed;
@@ -1865,6 +1866,14 @@ static void wvp_on_rx_data(pj_ice_sess *ice, unsigned comp_id,
     PJ_UNUSED_ARG(src_addr); PJ_UNUSED_ARG(src_addr_len);
 }
 
+static void wvp_deliver_next(struct wvp_test *t)
+{
+    struct wvp_pkt *p = t->txq.next;
+    pj_list_erase(p);
+    pj_ice_sess_on_rx_pkt(p->dst->ice, p->comp_id, p->transport_id,
+                          p->data, p->len, &p->src_addr, p->src_len);
+}
+
 /* Poll the timer heap and deliver queued packets for the given duration. */
 static void wvp_poll(struct wvp_test *t, unsigned msec)
 {
@@ -1879,12 +1888,8 @@ static void wvp_poll(struct wvp_test *t, unsigned msec)
 
         pj_timer_heap_poll(t->stun_cfg->timer_heap, NULL);
 
-        while (!pj_list_empty(&t->txq) && ++guard < 1000) {
-            struct wvp_pkt *p = t->txq.next;
-            pj_list_erase(p);
-            pj_ice_sess_on_rx_pkt(p->dst->ice, p->comp_id, p->transport_id,
-                                  p->data, p->len, &p->src_addr, p->src_len);
-        }
+        while (!pj_list_empty(&t->txq) && ++guard < 1000)
+            wvp_deliver_next(t);
 
         pj_gettimeofday(&now);
         if (PJ_TIME_VAL_GTE(now, stop))
@@ -1893,7 +1898,7 @@ static void wvp_poll(struct wvp_test *t, unsigned msec)
     }
 }
 
-/* Create a raw ICE session with a single host candidate. Pass
+/* Create a raw ICE session with a single candidate. Pass
  * wait_pair_timeout == -2 to keep the default (do not override the option).
  */
 static pj_status_t wvp_create_sess(struct wvp_test *t, struct wvp_sess *s,
@@ -1934,11 +1939,12 @@ static pj_status_t wvp_create_sess(struct wvp_test *t, struct wvp_sess *s,
         pj_ice_sess_set_options(s->ice, &opt);
     }
 
-    /* Add a single host candidate at this session's address. */
-    fnd = pj_str((char*)"Hhost");
+    fnd = pj_str((char*)(s->mapped ? "Smapped" : "Hhost"));
     status = pj_ice_sess_add_cand(s->ice, 1, WVP_TP_ID,
-                                  PJ_ICE_CAND_TYPE_HOST, 65535, &fnd,
-                                  &s->addr, &s->addr, &s->addr,
+                                  s->mapped ? PJ_ICE_CAND_TYPE_SRFLX :
+                                              PJ_ICE_CAND_TYPE_HOST,
+                                  65535, &fnd, s->mapped ? s->mapped : &s->addr,
+                                  &s->addr, &s->addr,
                                   pj_sockaddr_get_len(&s->addr), &cand_id,
                                   s->transport);
     return status;
@@ -2607,6 +2613,106 @@ done:
     return rc;
 }
 
+/* Trickle candidates both while the passive triggered check is in flight
+ * and after it succeeds, before the controlling listener nominates it.
+ */
+static int trickle_passive_tcp_run(void)
+{
+    app_sess_t app;
+    struct wvp_test t;
+    struct wvp_sess a, b;
+    pj_ice_sess_options opt;
+    pj_ice_sess_cand other;
+    pj_sockaddr mapped;
+    pj_str_t public_ip = pj_str((char*)"192.0.2.1");
+    pj_str_t ip = pj_str((char*)"127.0.0.2");
+    unsigned i;
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -30;
+    pj_bzero(&t, sizeof(t));
+    pj_bzero(&a, sizeof(a));
+    pj_bzero(&b, sizeof(b));
+    pj_list_init(&t.txq);
+    t.stun_cfg = &app.stun_cfg;
+    t.pool = app.pool;
+    t.caller = &a;
+    t.callee = &b;
+    a.transport = PJ_CAND_TCP_ACTIVE;
+    b.transport = PJ_CAND_TCP_PASSIVE;
+    a.mapped = &mapped;
+    if (pj_sockaddr_init(pj_AF_INET(), &mapped, &public_ip, 9) ||
+        wvp_create_sess(&t, &a, "active", PJ_ICE_SESS_ROLE_CONTROLLED,
+                        34510, -2) ||
+        wvp_create_sess(&t, &b, "passive", PJ_ICE_SESS_ROLE_CONTROLLING,
+                        34511, -2))
+    {
+        rc = -31; goto done;
+    }
+    a.ice->cb.wait_tcp_connection = &tcp_pending;
+    pj_ice_sess_options_default(&opt);
+    opt.aggressive = PJ_FALSE;
+    opt.trickle = PJ_ICE_SESS_TRICKLE_FULL;
+    opt.nominated_check_delay = 30000;
+    if (pj_ice_sess_set_options(b.ice, &opt) ||
+        pj_ice_sess_create_check_list(b.ice, &a.ufrag, &a.pass, 0, NULL) ||
+        pj_ice_sess_start_check(b.ice) ||
+        pj_ice_sess_create_check_list(a.ice, &b.ufrag, &b.pass, 1,
+                                       b.ice->lcand) ||
+        pj_ice_sess_start_check(a.ice))
+    {
+        rc = -32; goto done;
+    }
+    pj_timer_heap_poll(t.stun_cfg->timer_heap, NULL);
+    ice_sess_on_peer_connection(a.ice, WVP_TP_ID, PJ_SUCCESS, &b.addr);
+    if (pj_list_empty(&t.txq)) {
+        rc = -33; goto done;
+    }
+    wvp_deliver_next(&t);
+    if (pj_ice_sess_update_check_list(b.ice, &a.ufrag, &a.pass, 1,
+                                       a.ice->lcand, PJ_FALSE) ||
+        b.ice->clist.count != 1 ||
+        b.ice->clist.checks[0].state != PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS)
+    {
+        rc = -34; goto done;
+    }
+    wvp_poll(&t, 0);
+    other = a.ice->lcand[0];
+    if (!b.ice->comp[0].valid_check || b.ice->is_nominating ||
+        pj_sockaddr_init(pj_AF_INET(), &other.addr, &ip, 9) ||
+        pj_ice_sess_update_check_list(b.ice, &a.ufrag, &a.pass, 1,
+                                       &other, PJ_FALSE) ||
+        b.ice->clist.count != 1 ||
+        b.ice->clist.checks[0].state != PJ_ICE_SESS_CHECK_STATE_SUCCEEDED)
+    {
+        rc = -35; goto done;
+    }
+    if (pj_ice_sess_update_check_list(b.ice, NULL, NULL, 0, NULL, PJ_TRUE)) {
+        rc = -36; goto done;
+    }
+    for (i=0; i<200 && (!a.completed || !b.completed); ++i)
+        wvp_poll(&t, 5);
+    if (t.shim_err || a.status != PJ_SUCCESS || b.status != PJ_SUCCESS ||
+        !a.ice->comp[0].nominated_check || !b.ice->comp[0].nominated_check ||
+        a.ice->comp[0].nominated_check->lcand->type !=
+            PJ_ICE_CAND_TYPE_PRFLX ||
+        a.ice->comp[0].nominated_check->lcand->transport !=
+            PJ_CAND_TCP_ACTIVE ||
+        b.ice->comp[0].nominated_check->rcand->transport !=
+            PJ_CAND_TCP_ACTIVE ||
+        pj_sockaddr_cmp(&b.ice->comp[0].nominated_check->rcand->addr,
+                        &a.addr))
+    {
+        rc = -37;
+    }
+done:
+    if (a.ice) pj_ice_sess_destroy(a.ice);
+    if (b.ice) pj_ice_sess_destroy(b.ice);
+    destroy_stun_config(&app);
+    return rc;
+}
+
 int ice_passive_tcp_test(void)
 {
     int rc = passive_tcp_run(PJ_TRUE, PJ_FALSE, PJ_FALSE, PJ_FALSE);
@@ -2616,6 +2722,8 @@ int ice_passive_tcp_test(void)
         rc = passive_tcp_run(PJ_FALSE, PJ_FALSE, PJ_TRUE, PJ_FALSE);
     if (!rc)
         rc = passive_tcp_run(PJ_FALSE, PJ_FALSE, PJ_TRUE, PJ_TRUE);
+    if (!rc)
+        rc = trickle_passive_tcp_run();
     if (!rc)
         rc = aggressive_passive_tcp_run(PJ_TRUE);
     if (!rc)
