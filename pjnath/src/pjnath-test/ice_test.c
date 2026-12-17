@@ -2472,7 +2472,6 @@ static int tcp_mapping_run(unsigned transports, pj_uint16_t local_port)
         return -10;
     pj_ice_strans_cfg_default(&cfg);
     cfg.stun_cfg = app.stun_cfg;
-    cfg.protocol = PJ_ICE_TP_TCP;
     cfg.stun_tp_cnt = transports;
     pj_ice_strans_stun_cfg_default(&cfg.stun_tp[0]);
     cfg.stun_tp[0].conn_type = PJ_STUN_TP_TCP;

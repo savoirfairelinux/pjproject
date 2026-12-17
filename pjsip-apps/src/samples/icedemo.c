@@ -401,9 +401,6 @@ static pj_status_t icedemo_init(void)
         icedemo.ice_cfg.turn.alloc_param.ka_interval = KA_INTERVAL;
     }
 
-    if (icedemo.opt.ice_tcp) {
-	icedemo.ice_cfg.protocol = PJ_ICE_TP_TCP;
-    }
 
     /* -= That's it for now, initialization is complete =- */
     return PJ_SUCCESS;

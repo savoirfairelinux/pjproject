@@ -345,13 +345,6 @@ typedef struct pj_ice_strans_turn_cfg
     int                  af;
 
     /**
-     * If we want to use UDP or TCP as described by RFC 6544.
-     * This will discover candidates via TCP sockets. Then it will
-     * transfer messages on the transport via TCP.
-     */
-    pj_ice_tp_type protocol;
-
-    /**
      * Optional TURN socket settings. The default values will be
      * initialized by #pj_turn_sock_cfg_default(). This contains
      * settings such as QoS.
@@ -418,7 +411,9 @@ typedef struct pj_ice_strans_turn_cfg
 /**
  * This structure describes ICE stream transport configuration. Application
  * should initialize the structure by calling #pj_ice_strans_cfg_default()
- * before changing the settings.
+ * before changing the settings. Select the direct candidate protocol
+ * per STUN transport with #pj_ice_strans_stun_cfg.conn_type and the
+ * relay protocol with #pj_turn_alloc_param.peer_conn_type.
  */
 typedef struct pj_ice_strans_cfg
 {
@@ -431,13 +426,6 @@ typedef struct pj_ice_strans_cfg
      * The default value is pj_AF_INET() (IPv4).
      */
     int                  af;
-
-    /**
-     * If we want to use UDP or TCP as described by RFC 6544.
-     * This will discover candidates via TCP sockets. Then it will
-     * transfer messages on the transport via TCP.
-     */
-    pj_ice_tp_type protocol;
 
     /**
      * STUN configuration which contains the timer heap and
