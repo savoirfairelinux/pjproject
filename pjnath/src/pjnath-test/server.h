@@ -72,6 +72,7 @@ typedef struct turn_allocation
 struct test_server
 {
     pj_pool_t           *pool;
+    pj_mutex_t          *tx_mutex;
     pj_uint32_t          flags;
     pj_stun_config      *stun_cfg;
     pj_ioqueue_op_key_t  send_key;
