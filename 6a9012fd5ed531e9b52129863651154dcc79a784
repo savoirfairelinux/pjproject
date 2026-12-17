@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "31af0ef8_b7203f65",
+        "filename": "pjnath/src/pjnath-test/turn_sock_test.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 725,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:46:39Z",
+      "side": 1,
+      "message": "[warning] Line 725: 🟡 This test requires the first small control packet to return `PJ_EPENDING`, but the TCP socket is drained before this send and the packet can be written synchronously (`PJ_SUCCESS`) on normal runs. `PJ_IOQUEUE_FAST_TRACK` being disabled does not itself guarantee socket backpressure, so the regression test can fail depending on OS/socket scheduling. Force backpressure deterministically (for example, constrain/hold the peer receive path) or accept the synchronous case and only assert queue behavior once a write is actually pending.",
+      "revId": "6a9012fd5ed531e9b52129863651154dcc79a784",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "281ab241_ebbdda4a",
+        "filename": "pjnath/src/pjnath/turn_sock.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1221,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:46:39Z",
+      "side": 1,
+      "message": "[warning] Line 1221: 🟡 These application callbacks now run while `turn_sock-\u003egrp_lock` is held, unlike the previous completion path. A callback that acquires an outer/application lock can deadlock against another thread holding that lock while waiting for this group lock. Collect the results under the lock, then invoke callbacks after releasing it while retaining the socket lifetime as needed.",
+      "revId": "6a9012fd5ed531e9b52129863651154dcc79a784",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
