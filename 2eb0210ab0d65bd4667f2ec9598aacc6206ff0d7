@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "6b4d32e5_31762575",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 2
+      },
+      "lineNbr": 1873,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T15:44:16Z",
+      "side": 1,
+      "message": "[warning] Line 1873: 🟡 When `agent_passive_timeout` is negative, this branch skips the passive wait and falls through to immediate `PJNATH_EICEFAILED`, even if `wait_valid_pair_timeout` is enabled. The option documentation says disabling the dedicated timeout leaves the normal valid-pair timeout available; route this case through `wait_valid_pair_or_fail()` using the normal timeout, and retain immediate failure only when both waits are disabled. Add coverage for aggressive nomination with `agent_passive_timeout \u003d -1` and a nonnegative `wait_valid_pair_timeout`.",
+      "revId": "2eb0210ab0d65bd4667f2ec9598aacc6206ff0d7",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
