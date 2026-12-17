@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "6af1ed07_1d9afbab",
+        "filename": "pjnath/src/pjnath-test/ice_test.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 4263,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:34:16Z",
+      "side": 1,
+      "message": "[warning] Line 4263: 🟡 This regression only waits for and asserts the controlling side\u0027s selected pair. The failure being fixed is disagreement between agents; assert that the controlled side completes and selects the corresponding pair too, otherwise this test can pass while the peer commits to the opposite path.",
+      "revId": "7756be0d32a4fcd30f324f554280d71d95c31643",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
