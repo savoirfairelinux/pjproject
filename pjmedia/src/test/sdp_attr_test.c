@@ -236,6 +236,7 @@ static int ice_candidate_test(pj_pool_t *pool)
     pj_str_t input = pj_str("a 1 tcp 42 192.0.2.1 4000 typ srflx "
                             "raddr 10.1.2.3 rport 5000 tcptype so generation 0");
     pj_str_t mid = pj_str("audio");
+    pj_bool_t end = PJ_TRUE;
     pj_ice_sess_cand c[2], decoded[2];
     pjmedia_sdp_session *sdp = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_session);
     unsigned i, count = PJ_ARRAY_SIZE(decoded);
@@ -245,7 +246,12 @@ static int ice_candidate_test(pj_pool_t *pool)
     c[1] = c[0];
     c[1].transport = PJ_CAND_UDP;
     PJ_TEST_SUCCESS(pjmedia_ice_trickle_encode_sdp(pool, sdp, &mid, NULL,
-                    NULL, 2, c, PJ_FALSE), NULL, return -401);
+                    NULL, 2, c, PJ_TRUE), NULL, return -401);
+    count = 1;
+    PJ_TEST_EQ(pjmedia_ice_trickle_decode_sdp(sdp, 0, NULL, NULL, NULL,
+               &count, decoded, &end), PJ_ETOOSMALL, NULL, return -408);
+    PJ_TEST_EQ(end, PJ_FALSE, NULL, return -409);
+    count = PJ_ARRAY_SIZE(decoded);
     PJ_TEST_SUCCESS(pjmedia_ice_trickle_decode_sdp(sdp, 0, NULL, NULL, NULL,
                     &count, decoded, NULL), NULL, return -402);
     PJ_TEST_EQ(count, 2, NULL, return -403);

@@ -5886,6 +5886,7 @@ static void trickle_ice_recv_sip_info(pjsua_call *call, pjsip_rx_data *rdata)
 {
     pjsip_media_type med_type;
     pjsip_rdata_sdp_info *sdp_info;
+    pj_ice_sess_cand *cand;
     pj_status_t status;
     unsigned i, j, med_cnt;
     pj_bool_t use_med_prov;
@@ -5903,14 +5904,14 @@ static void trickle_ice_recv_sip_info(pjsua_call *call, pjsip_rx_data *rdata)
 
     PJSUA_LOCK();
 
-    /* Retrieve the candidates from the SDP */
+    /* The fragment may contain candidates for multiple components. */
+    cand = pj_pool_calloc(rdata->tp_info.pool, PJ_ICE_MAX_CAND, sizeof(*cand));
     use_med_prov = call->med_prov_cnt > call->med_cnt;
     med_cnt = use_med_prov? call->med_prov_cnt : call->med_cnt;
     for (i = 0; i < sdp_info->sdp->media_count; ++i) {
         pjmedia_transport *tp = NULL;
         pj_str_t mid, ufrag, pwd;
-        unsigned cand_cnt = PJ_ICE_ST_MAX_CAND;
-        pj_ice_sess_cand cand[PJ_ICE_ST_MAX_CAND];
+        unsigned cand_cnt = PJ_ICE_MAX_CAND;
         pj_bool_t end_of_cand;
 
         status = pjmedia_ice_trickle_decode_sdp(sdp_info->sdp, i, &mid,

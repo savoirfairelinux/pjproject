@@ -378,7 +378,9 @@ PJ_DECL(pj_status_t) pjmedia_ice_trickle_update(
  * @param cand          Output, the candidates.
  * @param end_of_cand   Output, end of candidate indication.
  *
- * @return              PJ_SUCCESS, or the appropriate error code.
+ * @return              PJ_SUCCESS, or PJ_ETOOSMALL if valid candidates
+ *                      exceed the supplied capacity. In that case
+ *                      end_of_cand is false; retry with a larger array.
  */
 PJ_DECL(pj_status_t) pjmedia_ice_trickle_decode_sdp(
                                             const pjmedia_sdp_session *sdp,

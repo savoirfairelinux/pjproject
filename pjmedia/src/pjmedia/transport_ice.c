@@ -541,23 +541,30 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_decode_sdp(
         }
     }
 
-    if (cand_cnt && cand && *cand_cnt > 0) {
+    if (cand_cnt && cand) {
         pj_status_t status;
         unsigned i, cnt = 0;
+        pj_ice_sess_cand extra;
 
-        for (i=0; i<m->attr_count && cnt<*cand_cnt; ++i) {
+        for (i=0; i<m->attr_count; ++i) {
             a = m->attr[i];
             if (pj_strcmp(&a->name, &STR_CANDIDATE)!=0)
                 continue;
 
             /* Parse candidate */
-            status = parse_cand("trickle-ice", NULL, &a->value, &cand[cnt]);
+            status = parse_cand("trickle-ice", NULL, &a->value,
+                                cnt < *cand_cnt ? &cand[cnt] : &extra);
             if (status != PJ_SUCCESS) {
                 PJ_PERROR(4,("trickle-ice", status,
                              "Error in parsing SDP candidate attribute '%.*s', "
                              "candidate is ignored",
                              (int)a->value.slen, a->value.ptr));
                 continue;
+            }
+            if (cnt == *cand_cnt) {
+                if (end_of_cand)
+                    *end_of_cand = PJ_FALSE;
+                return PJ_ETOOSMALL;
             }
             ++cnt;
         }
@@ -719,7 +726,7 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_send_local_cand(
 {
     struct transport_ice *tp_ice = (struct transport_ice*)tp;
     pj_str_t ufrag, pwd;
-    pj_ice_sess_cand cand[PJ_ICE_MAX_CAND];
+    pj_ice_sess_cand *cand;
     unsigned cand_cnt, i, comp_cnt;
     pj_bool_t end_of_cand;
     pj_status_t status;
@@ -736,6 +743,7 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_send_local_cand(
     pj_ice_strans_get_ufrag_pwd(tp_ice->ice_st, &ufrag, &pwd, NULL, NULL);
 
     cand_cnt = 0;
+    cand = pj_pool_calloc(sdp_pool, PJ_ICE_MAX_CAND, sizeof(*cand));
     comp_cnt = pj_ice_strans_get_running_comp_cnt(tp_ice->ice_st);
     for (i = 0; i < comp_cnt; ++i) {
         unsigned cnt = PJ_ICE_MAX_CAND - cand_cnt;
@@ -1955,8 +1963,9 @@ static pj_status_t transport_media_create(pjmedia_transport *tp,
             pjmedia_ice_sdp_has_trickle(rem_sdp, media_index))
         {
             pj_str_t ufrag, pwd;
-            unsigned cand_cnt = PJ_ICE_ST_MAX_CAND;
-            pj_ice_sess_cand cand[PJ_ICE_ST_MAX_CAND];
+            unsigned cand_cnt = PJ_ICE_MAX_CAND;
+            pj_ice_sess_cand *cand = pj_pool_calloc(sdp_pool, cand_cnt,
+                                                    sizeof(*cand));
             pj_bool_t end_of_cand;
 
             status = pjmedia_ice_trickle_decode_sdp(rem_sdp, media_index,
