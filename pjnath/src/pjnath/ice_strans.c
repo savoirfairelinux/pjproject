@@ -248,7 +248,7 @@ struct pj_ice_strans
     unsigned                 buf_size;  /**< Buffer size.               */
     pending_send            *send_buf;  /**< Send buffers.              */
     pj_bool_t                is_pending;/**< Any pending send?          */
-    pj_bool_t                stopping;
+    pj_bool_t                defer_cancellations;
     unsigned                 cancelled_sends;
 
     pj_timer_entry           ka_timer;  /**< STUN keep-alive timer.     */
@@ -1540,13 +1540,17 @@ PJ_DEF(pj_status_t) pj_ice_strans_set_options(pj_ice_strans *ice_st,
 PJ_DEF(pj_status_t) pj_ice_strans_update_comp_cnt( pj_ice_strans *ice_st,
                                                    unsigned comp_cnt)
 {
-    unsigned i;
+    unsigned i, cancelled;
 
     PJ_ASSERT_RETURN(ice_st && comp_cnt < ice_st->comp_cnt, PJ_EINVAL);
     PJ_ASSERT_RETURN(ice_st->ice == NULL, PJ_EINVALIDOP);
 
     pj_grp_lock_acquire(ice_st->grp_lock);
 
+    /* Socket shutdown may synchronously cancel the head of the send
+     * queue. Don't resume it until the component list is consistent.
+     */
+    ice_st->defer_cancellations = PJ_TRUE;
     for (i=comp_cnt; i<ice_st->comp_cnt; ++i) {
         pj_ice_strans_comp *comp = ice_st->comp[i];
         unsigned j;
@@ -1560,6 +1564,7 @@ PJ_DEF(pj_status_t) pj_ice_strans_update_comp_cnt( pj_ice_strans *ice_st,
         }
         for (j = 0; j < ice_st->cfg.turn_tp_cnt; ++j) {
             if (comp->turn[j].sock) {
+                ice_turn_cancel_relay_writes(comp->turn[j].sock);
                 pj_turn_sock_destroy(comp->turn[j].sock);
                 comp->turn[j].sock = NULL;
             }
@@ -1568,12 +1573,21 @@ PJ_DEF(pj_status_t) pj_ice_strans_update_comp_cnt( pj_ice_strans *ice_st,
         ice_st->comp[i] = NULL;
     }
     ice_st->comp_cnt = comp_cnt;
+    cancelled = ice_st->cancelled_sends;
+    ice_st->cancelled_sends = 0;
+    ice_st->defer_cancellations = PJ_FALSE;
+    pj_grp_lock_add_ref(ice_st->grp_lock);
     pj_grp_lock_release(ice_st->grp_lock);
 
     PJ_LOG(4,(ice_st->obj_name,
               "Updated ICE stream transport components number to %d",
               comp_cnt));
 
+    while (cancelled) {
+        --cancelled;
+        on_data_sent(ice_st, -PJ_ECANCELLED);
+    }
+    pj_grp_lock_dec_ref(ice_st->grp_lock);
     return PJ_SUCCESS;
 }
 
@@ -2110,7 +2124,7 @@ PJ_DEF(pj_status_t) pj_ice_strans_stop_ice(pj_ice_strans *ice_st)
             ice_st->empty_idx = next;
         }
         ice_st->rem_cand_end = PJ_FALSE;
-        ice_st->stopping = PJ_TRUE;
+        ice_st->defer_cancellations = PJ_TRUE;
         ice_st->ice_prev = ice_st->ice;
         ice_st->ice = NULL;
         pj_ice_sess_detach_grp_lock(ice_st->ice_prev, &ice_st->ice_prev_hndlr);
@@ -2125,9 +2139,11 @@ PJ_DEF(pj_status_t) pj_ice_strans_stop_ice(pj_ice_strans *ice_st)
 #if PJ_HAS_TCP
         close_tcp_peers(ice_st, PJ_FALSE);
 #endif
+        if (ice_st->cancelled_sends)
+            ice_st->is_pending = PJ_FALSE;
         cancelled += ice_st->cancelled_sends;
         ice_st->cancelled_sends = 0;
-        ice_st->stopping = PJ_FALSE;
+        ice_st->defer_cancellations = PJ_FALSE;
     }
 
     ice_st->state = PJ_ICE_STRANS_STATE_INIT;
@@ -2202,24 +2218,26 @@ static pj_status_t send_data(pj_ice_strans *ice_st,
     void *buf = (void *)data;
     pj_status_t status;
 
-    PJ_ASSERT_RETURN(ice_st && comp_id && comp_id <= ice_st->comp_cnt &&
-                     dst_addr && dst_addr_len, PJ_EINVAL);
+    PJ_ASSERT_RETURN(ice_st && comp_id && dst_addr && dst_addr_len, PJ_EINVAL);
 
+    pj_grp_lock_acquire(ice_st->grp_lock);
+    if (comp_id > ice_st->comp_cnt) {
+        /* A queued send may outlive its component. */
+        pj_grp_lock_release(ice_st->grp_lock);
+        if (call_cb)
+            on_data_sent(ice_st, -PJ_ECANCELLED);
+        return PJ_EINVAL;
+    }
     comp = ice_st->comp[comp_id-1];
 
     /* Check that default candidate for the component exists */
     if (comp->default_cand >= comp->cand_cnt) {
         status = PJ_EINVALIDOP;
+        pj_grp_lock_release(ice_st->grp_lock);
         if (call_cb)
             on_data_sent(ice_st, -status);
         return status;
     }
-
-    /* Protect with group lock, since this may cause race condition with
-     * pj_ice_strans_stop_ice().
-     * See ticket #1877.
-     */
-    pj_grp_lock_acquire(ice_st->grp_lock);
 
     if (use_buf && ice_st->num_buf > 0) {
         status = use_buffer(ice_st, comp_id, data, data_len, dst_addr,
@@ -2839,9 +2857,8 @@ static pj_bool_t on_data_sent(pj_ice_strans *ice_st, pj_ssize_t sent)
     if (ice_st->destroy_req || (ice_st->num_buf && !ice_st->is_pending))
         return PJ_TRUE;
 
-    if (ice_st->stopping && sent == -PJ_ECANCELLED) {
+    if (ice_st->defer_cancellations && sent == -PJ_ECANCELLED) {
         ++ice_st->cancelled_sends;
-        ice_st->is_pending = PJ_FALSE;
         return PJ_TRUE;
     }
 
@@ -2849,7 +2866,7 @@ static pj_bool_t on_data_sent(pj_ice_strans *ice_st, pj_ssize_t sent)
         (*ice_st->cb.on_data_sent)(ice_st, sent);
     }
 
-    if (ice_st->num_buf)
+    if (!ice_st->destroy_req && ice_st->num_buf)
         check_pending_send(ice_st);
 
     return PJ_TRUE;

@@ -2475,7 +2475,8 @@ static pj_bool_t on_data_sent(pj_activesock_t *asock,
         }
     }
 
-    if (!stun_sock->is_destroying && stun_sock->cb.on_data_sent) {
+    /* Unregister drains pending application writes with -PJ_ECANCELLED. */
+    if (stun_sock->cb.on_data_sent) {
         if (send_key == &stun_sock->send_key)
             send_key = NULL;
         alive = stun_sock->cb.on_data_sent(stun_sock, send_key, sent);

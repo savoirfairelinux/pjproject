@@ -686,6 +686,7 @@ struct send_queue_test
     pj_bool_t   init_done;
     pj_status_t init_status;
     unsigned    sent_cnt;
+    unsigned    cancelled_cnt;
 };
 
 static void queue_test_on_complete(pj_ice_strans *ice_st,
@@ -708,6 +709,9 @@ static void queue_test_on_data_sent(pj_ice_strans *ice_st, pj_ssize_t sent)
 
     if (sent > 0)
         ++test->sent_cnt;
+    else if (sent == -PJ_ECANCELLED &&
+             pj_ice_strans_get_running_comp_cnt(ice_st) == 1)
+        ++test->cancelled_cnt;
 }
 
 int ice_send_queue_test(void)
@@ -737,13 +741,13 @@ int ice_send_queue_test(void)
     cfg.stun_tp_cnt = 1;
     pj_ice_strans_stun_cfg_default(&cfg.stun_tp[0]);
     cfg.stun_tp[0].af = pj_AF_INET();
-    cfg.num_send_buf = 2;
+    cfg.num_send_buf = 4;
     cfg.send_buf_size = sizeof(small);
 
     pj_bzero(&cb, sizeof(cb));
     cb.on_ice_complete = &queue_test_on_complete;
     cb.on_data_sent = &queue_test_on_data_sent;
-    status = pj_ice_strans_create("queue", &cfg, 1, &test, &cb, &ice);
+    status = pj_ice_strans_create("queue", &cfg, 2, &test, &cb, &ice);
     if (status != PJ_SUCCESS) {
         rc = -911;
         goto on_return;
@@ -808,8 +812,33 @@ int ice_send_queue_test(void)
         goto on_return;
     }
     poll_events(&app_sess.stun_cfg, 100, PJ_FALSE);
-    if (test.sent_cnt != 2)
+    if (test.sent_cnt != 2) {
         rc = -918;
+        goto on_return;
+    }
+
+    /* Removing RTCP must cancel both its in-flight and queued writes
+     * without blocking the intervening and trailing RTP writes.
+     */
+    {
+        unsigned i;
+        for (i=0; i<4; ++i) {
+            status = pj_ice_strans_sendto2(ice, 2-(i%2), small, sizeof(small),
+                                           &dst, pj_sockaddr_get_len(&dst));
+            if (status != PJ_EPENDING) {
+                rc = -919;
+                goto on_return;
+            }
+        }
+        if (pj_ice_strans_update_comp_cnt(ice, 1) != PJ_SUCCESS) {
+            rc = -920;
+            goto on_return;
+        }
+        for (i=0; i<100 && test.sent_cnt < 4; ++i)
+            poll_events(&app_sess.stun_cfg, 20, PJ_FALSE);
+        if (test.sent_cnt != 4 || test.cancelled_cnt != 2)
+            rc = -921;
+    }
 
 on_return:
     if (ice)
