@@ -3295,6 +3295,8 @@ static pj_status_t vfull_run(struct vfull_test *t, pj_timer_heap_t *heap)
     {
         struct vfull_pkt *p, *next;
         pj_bool_t hold = PJ_FALSE;
+        pj_time_val next_delay;
+        pj_size_t polls_left;
         unsigned i;
 
         /* Drive the checklist without waiting Ta between checks. */
@@ -3306,7 +3308,15 @@ static pj_status_t vfull_run(struct vfull_test *t, pj_timer_heap_t *heap)
             if (status != PJ_SUCCESS)
                 return status;
         }
-        pj_timer_heap_poll(heap, NULL);
+        /* STUN cleanup timers can fill a poll before the pacing timer. */
+        polls_left = pj_timer_heap_count(heap) + 1;
+        do {
+            pj_timer_heap_poll(heap, &next_delay);
+            if (next_delay.sec || next_delay.msec)
+                break;
+        } while (--polls_left);
+        if (!polls_left)
+            return PJ_ETIMEDOUT;
 
         /* The peer holds its responses until every check has been sent,
          * so that all of them succeed before nomination starts.
