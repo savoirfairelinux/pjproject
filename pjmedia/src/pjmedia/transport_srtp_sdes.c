@@ -294,6 +294,8 @@ static pj_status_t sdes_media_create( pjmedia_transport *tp,
 
         /* Get transport protocol and drop any RTCP-FB flag */
         rem_proto = pjmedia_sdp_transport_get_proto(&m->desc.transport);
+        if (srtp->member_tp->type == PJMEDIA_TRANSPORT_TYPE_ICE)
+            PJMEDIA_TP_PROTO_TRIM_FLAG(rem_proto, PJMEDIA_TP_PROTO_TCP);
         PJMEDIA_TP_PROTO_TRIM_FLAG(rem_proto, PJMEDIA_TP_PROFILE_RTCP_FB);
         if (rem_proto != PJMEDIA_TP_PROTO_RTP_AVP &&
             rem_proto != PJMEDIA_TP_PROTO_RTP_SAVP)
@@ -350,6 +352,8 @@ static pj_status_t sdes_encode_sdp( pjmedia_transport *tp,
 
         /* Get transport protocol and drop any RTCP-FB flag */
         proto = pjmedia_sdp_transport_get_proto(&m->desc.transport);
+        if (srtp->member_tp->type == PJMEDIA_TRANSPORT_TYPE_ICE)
+            PJMEDIA_TP_PROTO_TRIM_FLAG(proto, PJMEDIA_TP_PROTO_TCP);
         PJMEDIA_TP_PROTO_TRIM_FLAG(proto, PJMEDIA_TP_PROFILE_RTCP_FB);
         if (proto != PJMEDIA_TP_PROTO_RTP_AVP &&
             proto != PJMEDIA_TP_PROTO_RTP_SAVP)
@@ -375,6 +379,8 @@ static pj_status_t sdes_encode_sdp( pjmedia_transport *tp,
      */
     if (srtp->offerer_side) {
 
+        pj_bool_t tcp = (pjmedia_sdp_transport_get_proto(&m_loc->desc.transport)
+                         & PJMEDIA_TP_PROTO_TCP) != 0;
         /* Generate transport */
         switch (srtp->setting.use) {
             case PJMEDIA_SRTP_DISABLED:
@@ -390,6 +396,12 @@ static pj_status_t sdes_encode_sdp( pjmedia_transport *tp,
                 break;
         }
 
+        if (tcp) {
+            m_loc->desc.transport = pj_stricmp(&m_loc->desc.transport,
+                                               &ID_RTP_SAVP) == 0 ?
+                                    pj_str("TCP/RTP/SAVP") :
+                                    pj_str("TCP/RTP/AVP");
+        }
         /* Generate crypto attribute if not yet */
         if (pjmedia_sdp_media_find_attr(m_loc, &ID_CRYPTO, NULL) == NULL) {
             int tag = 1;
@@ -432,6 +444,8 @@ static pj_status_t sdes_encode_sdp( pjmedia_transport *tp,
 
         /* Get transport protocol and drop any RTCP-FB flag */
         rem_proto = pjmedia_sdp_transport_get_proto(&m_rem->desc.transport);
+        if (srtp->member_tp->type == PJMEDIA_TRANSPORT_TYPE_ICE)
+            PJMEDIA_TP_PROTO_TRIM_FLAG(rem_proto, PJMEDIA_TP_PROTO_TCP);
         PJMEDIA_TP_PROTO_TRIM_FLAG(rem_proto, PJMEDIA_TP_PROFILE_RTCP_FB);
 
         /* Generate transport */
@@ -673,6 +687,8 @@ static pj_status_t sdes_media_start( pjmedia_transport *tp,
 
         /* Get transport protocol and drop any RTCP-FB flag */
         rem_proto = pjmedia_sdp_transport_get_proto(&m_rem->desc.transport);
+        if (srtp->member_tp->type == PJMEDIA_TRANSPORT_TYPE_ICE)
+            PJMEDIA_TP_PROTO_TRIM_FLAG(rem_proto, PJMEDIA_TP_PROTO_TCP);
         PJMEDIA_TP_PROTO_TRIM_FLAG(rem_proto, PJMEDIA_TP_PROFILE_RTCP_FB);
         if (rem_proto != PJMEDIA_TP_PROTO_RTP_AVP &&
             rem_proto != PJMEDIA_TP_PROTO_RTP_SAVP)

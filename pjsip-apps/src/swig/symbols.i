@@ -441,6 +441,7 @@ typedef enum pjmedia_tp_proto
     PJMEDIA_TP_PROTO_UDP = (1 << 1),
     PJMEDIA_TP_PROTO_RTP = (1 << 2),
     PJMEDIA_TP_PROTO_DTLS = (1 << 3),
+    PJMEDIA_TP_PROTO_TCP = (1 << 4),
     PJMEDIA_TP_PROFILE_RTCP_FB = (1 << 13),
     PJMEDIA_TP_PROFILE_SRTP = (1 << 14),
     PJMEDIA_TP_PROFILE_AVP = (1 << 15),

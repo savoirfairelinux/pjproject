@@ -1728,6 +1728,12 @@ static pj_status_t dtls_encode_sdp( pjmedia_transport *tp,
     PJ_UNUSED_ARG(sdp_pool);
 
     m_loc = sdp_local->media[media_index];
+    /* RFC 6544: DTLS owns setup, even when ICE encoded a TCP default. */
+    if (ds->srtp->member_tp->type == PJMEDIA_TRANSPORT_TYPE_ICE &&
+        pjmedia_sdp_media_find_attr2(m_loc, "connection", NULL))
+    {
+        pjmedia_sdp_media_remove_all_attr(m_loc, "setup");
+    }
     if (ds->srtp->offerer_side) {
         /* As offerer */
 

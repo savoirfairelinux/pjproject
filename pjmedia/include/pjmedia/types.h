@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -94,6 +94,9 @@ typedef enum pjmedia_tp_proto
 
     /** DTLS transport */
     PJMEDIA_TP_PROTO_DTLS           = (1 << 3),
+
+    /** TCP transport (RFC 4571) */
+    PJMEDIA_TP_PROTO_TCP            = (1 << 4),
 
 
     /* Basic profiles */

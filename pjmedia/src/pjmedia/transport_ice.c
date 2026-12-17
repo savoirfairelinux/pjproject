@@ -1997,43 +1997,107 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
                                       const pjmedia_sdp_session *remote,
                                       unsigned index)
 {
-    pj_ice_sess_cand def;
-    pj_str_t role, connection = pj_str("new");
+    pj_ice_sess_cand def, cands[PJ_ICE_ST_MAX_CAND];
+    pj_str_t role, connection;
     pjmedia_sdp_attr *a;
+    const pjmedia_sdp_media *rem = remote ? remote->media[index] : NULL;
+    pj_bool_t existing, dtls, tcp_offer;
+    unsigned cnt = PJ_ARRAY_SIZE(cands), i;
+    pj_ice_cand_transport required;
+    char addr[PJ_INET6_ADDRSTRLEN];
     pj_status_t status;
 
-    if (!pjmedia_sdp_media_find_attr2(m, "candidate", NULL))
+    if (!m->desc.port || !pjmedia_sdp_media_find_attr2(m, "candidate", NULL))
         return PJ_SUCCESS;
     status = pj_ice_strans_get_def_cand(tp_ice->ice_st, COMP_RTP, &def);
-    if (status != PJ_SUCCESS || def.transport == PJ_CAND_UDP)
+    if (status != PJ_SUCCESS)
         return status;
 
-    if (!pjmedia_sdp_media_find_attr2(m, "setup", NULL)) {
+    existing = pj_ice_strans_get_state(tp_ice->ice_st) ==
+               PJ_ICE_STRANS_STATE_RUNNING &&
+               (!remote || !tp_ice->rem_offer_state.ice_restart);
+    tcp_offer = rem && (pjmedia_sdp_transport_get_proto(&rem->desc.transport)
+                        & PJMEDIA_TP_PROTO_TCP);
+    if (!pj_sockaddr_has_addr(&def.addr)) {
+        status = pj_ice_strans_enum_cands(tp_ice->ice_st, COMP_RTP,
+                                          &cnt, cands);
+        if (status != PJ_SUCCESS)
+            return status;
+        for (i=0; i<cnt && !pj_sockaddr_has_addr(&cands[i].addr); ++i)
+            ;
+        if (i == cnt)
+            return PJ_SUCCESS;
+        def = cands[i];
+    }
+    if (def.transport == PJ_CAND_UDP && !tcp_offer)
+        return PJ_SUCCESS;
+
+    dtls = rem && (pjmedia_sdp_media_find_attr2(rem, "fingerprint", NULL) ||
+                   pjmedia_sdp_attr_find2(remote->attr_count, remote->attr,
+                                          "fingerprint", NULL));
+    required = def.transport;
+    if (rem && !dtls) {
+        a = pjmedia_sdp_media_find_attr2(rem, "setup", NULL);
+        if (!a)
+            a = pjmedia_sdp_attr_find2(remote->attr_count, remote->attr,
+                                        "setup", NULL);
+        if (a && !pj_stricmp2(&a->value, "passive"))
+            required = PJ_CAND_TCP_ACTIVE;
+        else if (!a || !pj_stricmp2(&a->value, "active"))
+            required = PJ_CAND_TCP_PASSIVE;
+        else if (!pj_stricmp2(&a->value, "actpass")) {
+            if (required == PJ_CAND_UDP)
+                required = PJ_CAND_TCP_ACTIVE;
+        } else {
+            return PJMEDIA_SDP_EINPROTO;
+        }
+    }
+    if (def.transport != required) {
+        if (existing)
+            return PJMEDIA_SDP_EINPROTO;
+        status = pj_ice_strans_enum_cands(tp_ice->ice_st, COMP_RTP,
+                                          &cnt, cands);
+        if (status != PJ_SUCCESS)
+            return status;
+        for (i=0; i<cnt; ++i) {
+            if (cands[i].transport == required &&
+                pj_sockaddr_has_addr(&cands[i].addr))
+                break;
+        }
+        if (i == cnt)
+            return PJMEDIA_SDP_EINPROTO;
+        def = cands[i];
+    }
+    if (!m->conn) {
+        m->conn = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_conn);
+        m->conn->net_type = pj_str("IN");
+    }
+    m->conn->addr_type = def.addr.addr.sa_family == pj_AF_INET6() ?
+                         pj_str("IP6") : pj_str("IP4");
+    pj_strdup2(pool, &m->conn->addr,
+               pj_sockaddr_print(&def.addr, addr, sizeof(addr), 0));
+    m->desc.port = def.transport == PJ_CAND_TCP_ACTIVE ? 9 :
+                   pj_sockaddr_get_port(&def.addr);
+    if (rem) {
+        pj_strdup(pool, &m->desc.transport, &rem->desc.transport);
+    } else {
+        m->desc.transport = (pjmedia_sdp_transport_get_proto(&m->desc.transport)
+                             & PJMEDIA_TP_PROFILE_RTCP_FB) ?
+                            pj_str("TCP/RTP/AVPF") : pj_str("TCP/RTP/AVP");
+    }
+    if (!dtls) {
         role = def.transport == PJ_CAND_TCP_ACTIVE ? pj_str("active") :
                                                    pj_str("passive");
-        if (remote) {
-            a = pjmedia_sdp_media_find_attr2(remote->media[index], "setup",
-                                             NULL);
-            if (!a)
-                a = pjmedia_sdp_attr_find2(remote->attr_count, remote->attr,
-                                            "setup", NULL);
-            if (a && !pj_stricmp2(&a->value, "passive"))
-                role = pj_str("active");
-            else if (!a || !pj_stricmp2(&a->value, "active"))
-                role = pj_str("passive");
-        }
-        if (!pj_stricmp2(&role, "active"))
-            m->desc.port = 9;
+        pjmedia_sdp_media_remove_all_attr(m, "setup");
         a = pjmedia_sdp_attr_create(pool, "setup", &role);
         status = pjmedia_sdp_media_add_attr(m, a);
         if (status != PJ_SUCCESS)
             return status;
     }
-    if (!pjmedia_sdp_media_find_attr2(m, "connection", NULL)) {
-        a = pjmedia_sdp_attr_create(pool, "connection", &connection);
-        return pjmedia_sdp_media_add_attr(m, a);
-    }
-    return PJ_SUCCESS;
+    connection = existing ? pj_str("existing") : pj_str("new");
+    pjmedia_sdp_media_remove_all_attr(m, "connection");
+    a = pjmedia_sdp_attr_create(pool, "connection", &connection);
+    return pjmedia_sdp_media_add_attr(m, a);
 }
 
 
@@ -2060,8 +2124,10 @@ static pj_status_t transport_encode_sdp(pjmedia_transport *tp,
         tp_proto_loc = pjmedia_sdp_transport_get_proto(&m_loc->desc.transport);
         tp_proto_rem = m_rem? 
                 pjmedia_sdp_transport_get_proto(&m_rem->desc.transport) : 0;
-        PJMEDIA_TP_PROTO_TRIM_FLAG(tp_proto_loc, PJMEDIA_TP_PROFILE_RTCP_FB);
-        PJMEDIA_TP_PROTO_TRIM_FLAG(tp_proto_rem, PJMEDIA_TP_PROFILE_RTCP_FB);
+        PJMEDIA_TP_PROTO_TRIM_FLAG(tp_proto_loc, PJMEDIA_TP_PROFILE_RTCP_FB |
+                                                 PJMEDIA_TP_PROTO_TCP);
+        PJMEDIA_TP_PROTO_TRIM_FLAG(tp_proto_rem, PJMEDIA_TP_PROFILE_RTCP_FB |
+                                                 PJMEDIA_TP_PROTO_TCP);
 
         if ((tp_proto_loc != PJMEDIA_TP_PROTO_RTP_AVP) ||
             (m_rem && tp_proto_rem != PJMEDIA_TP_PROTO_RTP_AVP))

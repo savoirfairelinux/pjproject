@@ -277,7 +277,9 @@ static int ice_tcp_sdp_test(pj_pool_t *pool)
     pj_ice_strans_cfg *cfg = PJ_POOL_ALLOC_T(pool, pj_ice_strans_cfg);
     pj_timer_heap_t *timer = NULL;
     pj_str_t loop = pj_str("127.0.0.1");
-    pjmedia_sdp_session *offer = NULL;
+    pjmedia_sdp_session *offer = NULL, *wire[2], *reoffer = NULL;
+    pjmedia_sdp_attr *connection;
+    unsigned ready = 0;
     unsigned i;
     int rc = 0;
 
@@ -300,6 +302,8 @@ static int ice_tcp_sdp_test(pj_pool_t *pool)
         pjmedia_transport_info info;
         pj_ice_sess_cand c[2];
         unsigned count = PJ_ARRAY_SIZE(c);
+        char *buf = pj_pool_alloc(pool, 4096);
+        int len;
         char text[] = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\n"
                       "c=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
 
@@ -314,8 +318,19 @@ static int ice_tcp_sdp_test(pj_pool_t *pool)
                         NULL, {rc = -416; goto done;});
         m = sdp->media[0];
         m->desc.port = pj_sockaddr_get_port(&info.sock_info.rtp_addr_name);
+        if (!i)
+            reoffer = pjmedia_sdp_session_clone(pool, sdp);
         PJ_TEST_SUCCESS(pjmedia_transport_encode_sdp(tp[i], pool, sdp, offer,
                         0), NULL, {rc = -417; goto done;});
+        len = pjmedia_sdp_print(sdp, buf, 4095);
+        PJ_TEST_TRUE(len > 0, NULL, {rc = -427; goto done;});
+        buf[len] = '\0';
+        PJ_TEST_SUCCESS(pjmedia_sdp_parse(pool, buf, len, &wire[i]), NULL,
+                        {rc = -428; goto done;});
+        sdp = wire[i];
+        m = sdp->media[0];
+        PJ_TEST_EQ(pj_stricmp2(&m->desc.transport, "TCP/RTP/AVP"), 0, NULL,
+                   {rc = -426; goto done;});
         a = pjmedia_sdp_media_find_attr2(m, "setup", NULL);
         PJ_TEST_TRUE(a && !pj_strcmp2(&a->value, i ? "active" : "passive"),
                      NULL, {rc = -418; goto done;});
@@ -333,8 +348,40 @@ static int ice_tcp_sdp_test(pj_pool_t *pool)
                    {rc = -424; goto done;});
         PJ_TEST_EQ(m->desc.port, pj_sockaddr_get_port(&c[i].addr), NULL,
                    {rc = -425; goto done;});
-        offer = sdp;
+        if (!i)
+            offer = sdp;
     }
+    for (i=0; i<2; ++i) {
+        PJ_TEST_SUCCESS(pjmedia_transport_media_start(tp[i], pool, wire[i],
+                        wire[1-i], 0), NULL, {rc = -429; goto done;});
+    }
+    for (i=0; i<500 && ready != 3; ++i) {
+        pj_time_val delay = {0, 20};
+        unsigned j;
+        pj_timer_heap_poll(timer, NULL);
+        if (pj_ioqueue_poll(cfg->stun_cfg.ioqueue, &delay) < 0) {
+            rc = -430; goto done;
+        }
+        for (j=0; j<2; ++j) {
+            pjmedia_transport_info info;
+            pjmedia_ice_transport_info *ice;
+            pjmedia_transport_info_init(&info);
+            PJ_TEST_SUCCESS(pjmedia_transport_get_info(tp[j], &info), NULL,
+                            {rc = -431; goto done;});
+            ice = pjmedia_transport_info_get_spc_info(
+                              &info, PJMEDIA_TRANSPORT_TYPE_ICE);
+            if (ice && ice->active &&
+                ice->sess_state == PJ_ICE_STRANS_STATE_RUNNING)
+                ready |= 1u << j;
+        }
+    }
+    PJ_TEST_EQ(ready, 3, NULL, {rc = -432; goto done;});
+    PJ_TEST_SUCCESS(pjmedia_transport_encode_sdp(tp[0], pool, reoffer,
+                    NULL, 0), NULL, {rc = -433; goto done;});
+    connection = pjmedia_sdp_media_find_attr2(reoffer->media[0], "connection",
+                                              NULL);
+    PJ_TEST_TRUE(connection && !pj_strcmp2(&connection->value, "existing"),
+                 NULL, {rc = -434; goto done;});
 done:
     for (i=0; i<2; ++i) {
         if (tp[i])

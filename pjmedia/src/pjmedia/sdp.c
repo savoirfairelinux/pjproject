@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -1887,6 +1887,8 @@ PJ_DEF(pj_status_t) pjmedia_sdp_transport_cmp( const pj_str_t *t1,
     /* Check if boths are RTP/AVP based */
     t1_proto = pjmedia_sdp_transport_get_proto(t1);
     t2_proto = pjmedia_sdp_transport_get_proto(t2);
+    if ((t1_proto ^ t2_proto) & PJMEDIA_TP_PROTO_TCP)
+        return PJMEDIA_SDP_ETPORTNOTEQUAL;
     if (PJMEDIA_TP_PROTO_HAS_FLAG(t1_proto, PJMEDIA_TP_PROTO_RTP_AVP) && 
         PJMEDIA_TP_PROTO_HAS_FLAG(t2_proto, PJMEDIA_TP_PROTO_RTP_AVP))
     {
@@ -1939,6 +1941,15 @@ PJ_DEF(pj_uint32_t) pjmedia_sdp_transport_get_proto(const pj_str_t *tp)
         if (pj_stricmp2(&rest, "SAVPF") == 0)
             return PJMEDIA_TP_PROTO_RTP_SAVPF;
 
+    } else if (pj_stricmp2(&token, "TCP") == 0) {
+        if (!pj_stricmp2(&rest, "RTP/AVP"))
+            return PJMEDIA_TP_PROTO_TCP | PJMEDIA_TP_PROTO_RTP_AVP;
+        if (!pj_stricmp2(&rest, "RTP/AVPF"))
+            return PJMEDIA_TP_PROTO_TCP | PJMEDIA_TP_PROTO_RTP_AVPF;
+        if (!pj_stricmp2(&rest, "RTP/SAVP"))
+            return PJMEDIA_TP_PROTO_TCP | PJMEDIA_TP_PROTO_RTP_SAVP;
+        if (!pj_stricmp2(&rest, "RTP/SAVPF"))
+            return PJMEDIA_TP_PROTO_TCP | PJMEDIA_TP_PROTO_RTP_SAVPF;
     } else if (pj_stricmp2(&token, "UDP") == 0) {
         /* Starts with "UDP" */
 
