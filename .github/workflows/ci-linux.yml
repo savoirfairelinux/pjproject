@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - 'master'
+      - 'sfl-2.18'
       - '[0-9]+.[0-9]+.x'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -76,6 +77,29 @@ jobs:
             - 'libpjproject.pc.in'
             - 'tests/cmake/**'
             - '.github/**'
+
+  sfl-defaults:
+    name: SFL / checked-in ICE and SDP configuration
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: github.event_name != 'pull_request' || needs.detect-changes.outputs.any_src == 'true'
+    steps:
+    - uses: actions/checkout@v5
+    - name: Build with the unmodified fork configuration
+      run: |
+        ./configure
+        $MAKE_FAST
+        git diff --exit-code HEAD -- pjlib/include/pj/config_site.h
+    - name: Test ICE capacity, transports and SDP signaling
+      run: |
+        target=$(make -s infotarget)
+        (cd pjmedia/bin && ./pjmedia-test-$target $CI_MODE sdp_attr_test sdp_neg_test)
+        cd pjnath/bin
+        ./pjnath-test-$target $CI_MODE -w 3 \
+          stun_sock_test turn_sock_test ice_test trickle_ice_test \
+          ice_tcp_connect_test ice_tcp_frame_test ice_tcp_mapping_test \
+          ice_tcp_restart_test ice_passive_tcp_test ice_valid_list_full_test \
+          ice_default_send_test ice_turn_transport_test ice_shared_tp_nom_test
 
   default-build:
     # checking pure lib source distribution with plain configure & make
