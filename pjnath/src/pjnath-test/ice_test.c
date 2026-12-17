@@ -420,6 +420,52 @@ static void destroy_sess(struct test_sess *sess, unsigned wait_msec)
     pj_pool_safe_release(&sess->pool);
 }
 
+/* UDP must still work after init_ice(), before there is a valid pair. */
+int ice_default_send_test(void)
+{
+    app_sess_t app;
+    pj_ice_strans_cfg cfg;
+    pj_ice_strans_cb cb;
+    struct ice_ept ept;
+    pj_ice_sess_cand def;
+    pj_str_t loop = pj_str((char*)"127.0.0.1");
+    pj_status_t status;
+    unsigned i;
+    int rc = 0;
+
+    if (create_stun_config(&app) != PJ_SUCCESS)
+        return -10;
+    pj_bzero(&ept, sizeof(ept));
+    pj_bzero(&cb, sizeof(cb));
+    cb.on_rx_data = &ice_on_rx_data;
+    pj_ice_strans_cfg_default(&cfg);
+    cfg.stun_cfg = app.stun_cfg;
+    cfg.stun.loop_addr = PJ_TRUE;
+    cfg.opt.check_src_addr = PJ_FALSE;
+    if (pj_sockaddr_init(pj_AF_INET(), &cfg.stun.cfg.bound_addr, &loop, 0) ||
+        pj_ice_strans_create("early", &cfg, 1, &ept, &cb, &ept.ice) ||
+        pj_ice_strans_init_ice(ept.ice, PJ_ICE_SESS_ROLE_CONTROLLING,
+                               NULL, NULL) ||
+        pj_ice_strans_get_def_cand(ept.ice, 1, &def))
+    {
+        rc = -11; goto done;
+    }
+    status = pj_ice_strans_sendto2(ept.ice, 1, "media", 5, &def.addr,
+                                   pj_sockaddr_get_len(&def.addr));
+    if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+        rc = -12; goto done;
+    }
+    for (i=0; i<100 && !ept.result.rx_cnt[1]; ++i)
+        poll_events(&app.stun_cfg, 20, PJ_FALSE);
+    if (ept.result.rx_cnt[1] != 1)
+        rc = -13;
+done:
+    if (ept.ice)
+        pj_ice_strans_destroy(ept.ice);
+    destroy_stun_config(&app);
+    return rc;
+}
+
 #if PJ_HAS_TCP
 static int relay_transport_test(pj_stun_config *stun_cfg, pj_bool_t tcp)
 {

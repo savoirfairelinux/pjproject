@@ -2151,17 +2151,18 @@ static pj_status_t send_data(pj_ice_strans *ice_st,
     def_cand = &comp->cand_list[comp->default_cand];
     pj_bool_t add_header = def_cand->transport != PJ_CAND_UDP;
     /* If ICE is available, send data with ICE. If ICE nego is not completed
-     * yet, ICE will try to send using any valid candidate pair. For any
-     * failure, it will fallback to sending with the default candidate
-     * selected during initialization.
+     * yet, use the default candidate until a valid pair exists. Never
+     * redirect a failed send on a valid path to the SDP destination.
      *
      * https://github.com/pjsip/pjproject/issues/1416:
      * Once ICE has failed, also send data with the default candidate.
      */
     if (ice_st->ice && ice_st->state <= PJ_ICE_STRANS_STATE_RUNNING) {
         status = pj_ice_sess_send_data(ice_st->ice, comp_id, buf, data_len);
-        pj_grp_lock_release(ice_st->grp_lock);
-        goto on_return;
+        if (status != PJNATH_EICEINPROGRESS) {
+            pj_grp_lock_release(ice_st->grp_lock);
+            goto on_return;
+        }
     }
 
     pj_grp_lock_release(ice_st->grp_lock);

@@ -251,6 +251,7 @@ static int test_inner(int argc, char *argv[])
 #endif
 
 #if INCLUDE_ICE_TEST
+    UT_ADD_TEST(&test_app.ut_app, ice_default_send_test, 0);
     UT_ADD_TEST(&test_app.ut_app, ice_wait_valid_pair_test, 0);
 #if PJ_HAS_TCP
     UT_ADD_TEST(&test_app.ut_app, ice_turn_transport_test, 0);
