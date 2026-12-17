@@ -1,4 +1,4 @@
-/* 
+/*
  * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
@@ -90,20 +90,23 @@ pj_status_t ice_tcp_send_frame(ice_tcp_write **writes, pj_pool_t *pool,
 }
 
 pj_ioqueue_op_key_t *ice_tcp_sent(pj_activesock_t *sock,
-                                   pj_ioqueue_op_key_t *key, pj_ssize_t *sent)
+                                   pj_ioqueue_op_key_t *key, pj_ssize_t *sent,
+                                   pj_status_t *error)
 {
     ice_tcp_write *w = (ice_tcp_write*)key;
     pj_ioqueue_op_key_t *completed = NULL;
     pj_ssize_t result = *sent;
 
+    *error = PJ_SUCCESS;
     while (w->count) {
         pj_status_t status;
 
         if (result != (pj_ssize_t)w->frames[w->head].size) {
+            *error = result < 0 ? (pj_status_t)-result : PJ_EEOF;
             if (w->app_key) {
                 completed = w->app_key;
                 w->app_key = NULL;
-                *sent = result < 0 ? result : -PJ_EEOF;
+                *sent = -*error;
             }
             w->count = 0;
             break;

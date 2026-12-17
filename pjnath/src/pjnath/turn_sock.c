@@ -2306,12 +2306,15 @@ static pj_bool_t dataconn_on_data_sent(pj_activesock_t *asock,
 
     pj_grp_lock_acquire(conn->grp_lock);
     if (dataconn_active(conn, asock) && send_key->user_data != conn) {
+        pj_status_t error = PJ_SUCCESS;
         if (turn_sock->ice_framing)
-            send_key = ice_tcp_sent(asock, send_key, &sent);
-        if (send_key == &conn->send_key) {
+            send_key = ice_tcp_sent(asock, send_key, &sent, &error);
+        if (send_key == &conn->send_key)
             conn->app_pending = PJ_FALSE;
+        if (error)
+            dataconn_cleanup(conn);
+        if (send_key == &conn->send_key)
             on_data_sent(turn_sock, send_key, sent);
-        }
     }
     alive = dataconn_active(conn, asock);
     pj_grp_lock_release(conn->grp_lock);

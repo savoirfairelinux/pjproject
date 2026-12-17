@@ -4762,6 +4762,12 @@ pj_status_t ice_sess_rx_pkt(pj_ice_sess *ice, unsigned comp_id,
         /* Not a STUN packet. Check the source address while the session
          * is still locked, then call application's callback.
          */
+        if (ice->is_complete && comp->valid_check &&
+            comp->valid_check->tcp_id && !input)
+        {
+            pj_grp_lock_release(ice->grp_lock);
+            return PJNATH_EICEINSRCADDR;
+        }
         if (input && comp->valid_check) {
             const pj_ice_sess_check *selected = comp->valid_check;
             pj_bool_t valid = selected->tcp_id == input->id &&

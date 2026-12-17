@@ -673,32 +673,18 @@ static void close_incoming(incoming_sock *in)
         close_peer(asock);
 }
 
-static pj_bool_t on_data_read(pj_activesock_t *asock, void *data,
-                              pj_size_t size, pj_status_t status,
-                              pj_size_t *remainder)
+static void peer_failed(pj_activesock_t *asock, pj_status_t status)
 {
-    tcp_stream *stream = (tcp_stream*)pj_activesock_get_user_data(asock);
+    tcp_stream *stream = pj_activesock_get_user_data(asock);
     pj_stun_sock *sock = stream->owner;
-    pj_bool_t alive = PJ_FALSE;
     int i;
 
-    PJ_UNUSED_ARG(remainder);
-    pj_grp_lock_acquire(sock->grp_lock);
-    if (stream->closed || sock->is_destroying)
-        goto done;
-    if (status == PJ_SUCCESS) {
-        alive = parse_rx_packet(sock, asock, stream, data, size,
-                                &stream->peer, pj_sockaddr_get_len(&stream->peer));
-        if (alive || stream->closed || sock->is_destroying)
-            goto done;
-        status = PJ_ECANCELLED;
-    }
     if (status != PJ_EEOF)
-        PJ_PERROR(4, (sock->obj_name, status, "TCP read failed"));
+        PJ_PERROR(4, (sock->obj_name, status, "TCP peer I/O failed"));
     for (i=0; i<=sock->incoming_nb; ++i) {
         if (sock->incoming_socks[i]->sock == asock) {
             close_incoming(sock->incoming_socks[i]);
-            goto done;
+            return;
         }
     }
     for (i=0; i<=sock->outgoing_nb; ++i) {
@@ -720,7 +706,25 @@ static pj_bool_t on_data_read(pj_activesock_t *asock, void *data,
             break;
         }
     }
-done:
+}
+
+static pj_bool_t on_data_read(pj_activesock_t *asock, void *data,
+                              pj_size_t size, pj_status_t status,
+                              pj_size_t *remainder)
+{
+    tcp_stream *stream = pj_activesock_get_user_data(asock);
+    pj_stun_sock *sock = stream->owner;
+    pj_bool_t alive = PJ_FALSE;
+
+    PJ_UNUSED_ARG(remainder);
+    pj_grp_lock_acquire(sock->grp_lock);
+    if (status == PJ_SUCCESS && !stream->closed && !sock->is_destroying) {
+        alive = parse_rx_packet(sock, asock, stream, data, size,
+                                &stream->peer, pj_sockaddr_get_len(&stream->peer));
+        status = PJ_ECANCELLED;
+    }
+    if (!alive && !stream->closed && !sock->is_destroying)
+        peer_failed(asock, status);
     pj_grp_lock_release(sock->grp_lock);
     return alive;
 }
@@ -2286,8 +2290,12 @@ static pj_bool_t on_peer_sent(pj_activesock_t *asock,
     pj_stun_sock *sock = stream->owner;
     pj_bool_t alive = PJ_TRUE;
 
+    pj_status_t error;
+
     pj_grp_lock_acquire(sock->grp_lock);
-    key = ice_tcp_sent(asock, key, &sent);
+    key = ice_tcp_sent(asock, key, &sent, &error);
+    if (error && !stream->closed && !sock->is_destroying)
+        peer_failed(asock, error);
     if (key && !sock->is_destroying && sock->cb.on_data_sent) {
         alive = sock->cb.on_data_sent(sock, key == &sock->send_key ? NULL :
                                       key, sent);

@@ -23,7 +23,8 @@ pj_status_t ice_tcp_send_frame(ice_tcp_write **writes, pj_pool_t *pool,
                                const void *data, unsigned len, unsigned flags,
                                pj_bool_t app_data);
 pj_ioqueue_op_key_t *ice_tcp_sent(pj_activesock_t *sock,
-                                   pj_ioqueue_op_key_t *key, pj_ssize_t *sent);
+                                   pj_ioqueue_op_key_t *key, pj_ssize_t *sent,
+                                   pj_status_t *error);
 /* Return the pending application key once. The stream pool must outlive
  * backend cancellation even after the application has been notified. */
 pj_ioqueue_op_key_t *ice_tcp_cancel_writes(ice_tcp_write *writes);
