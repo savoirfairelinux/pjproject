@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -124,11 +124,12 @@ static pj_ioqueue_callback test_cb =
  * To test that the basic IOQueue functionality works. It will just exchange
  * data between two sockets.
  */ 
-static int compliance_test(const pj_ioqueue_cfg *cfg)
+static int compliance_test(const pj_ioqueue_cfg *cfg, pj_bool_t connected)
 {
     pj_sock_t ssock=-1, csock=-1;
-    pj_sockaddr_in addr, dst_addr;
-    int addrlen;
+    pj_sockaddr_in addr;
+    pj_sockaddr dst_addr;
+    int addrlen, dst_len;
     unsigned short port;
     pj_pool_t *pool = NULL;
     char *send_buf, *recv_buf;
@@ -247,16 +248,31 @@ static int compliance_test(const pj_ioqueue_cfg *cfg)
     // Set destination address to send the packet.
     TRACE_("set destination address...");
     temp = pj_str("127.0.0.1");
-    if ((rc=pj_sockaddr_in_init(&dst_addr, &temp, port)) != 0) {
+    if ((rc=pj_sockaddr_in_init(&dst_addr.ipv4, &temp, port)) != 0) {
         app_perror("...error: unable to resolve 127.0.0.1", rc);
         status=-290; goto on_error;
     }
 
-    // Write must return the number of bytes.
+    if (connected) {
+#if PJ_IOQUEUE_IMP != PJ_IOQUEUE_IMP_IOCP
+        char short_addr = 0;
+
+        bytes = bufsize;
+        rc = pj_ioqueue_sendto(ckey, &write_op, send_buf, &bytes, 0,
+                               &short_addr, sizeof(short_addr));
+        PJ_TEST_EQ(rc, PJ_EINVAL, NULL, {status=-292; goto on_error;});
+#endif
+        rc = pj_sock_connect(csock, &dst_addr, sizeof(dst_addr.ipv4));
+        PJ_TEST_SUCCESS(rc, NULL, {status=-291; goto on_error;});
+    }
+
+    /* PJ_IOQUEUE_FAST_TRACK=0 also exercises the queued NULL destination. */
     TRACE_("start sendto...");
     bytes = bufsize;
-    rc = pj_ioqueue_sendto(ckey, &write_op, send_buf, &bytes, 0, &dst_addr, 
-                           sizeof(dst_addr));
+    dst_len = PJ_IOQUEUE_FAST_TRACK ? sizeof(dst_addr.ipv4) : sizeof(dst_addr);
+    rc = pj_ioqueue_sendto(ckey, &write_op, send_buf, &bytes, 0,
+                           connected ? NULL : &dst_addr,
+                           connected ? 0 : dst_len);
     if (rc != PJ_SUCCESS && rc != PJ_EPENDING) {
         app_perror("...error: pj_ioqueue_sendto", rc);
         status=-30; goto on_error;
@@ -1191,9 +1207,16 @@ static int udp_ioqueue_test_imp(const pj_ioqueue_cfg *cfg)
 
     //goto pass1;
     PJ_LOG(3, (THIS_FILE, "...compliance test (%s)", title));
-    if ((status=compliance_test(cfg)) != 0) {
+    if ((status=compliance_test(cfg, PJ_FALSE)) != 0) {
         return status;
     }
+#if PJ_IOQUEUE_IMP != PJ_IOQUEUE_IMP_SYMBIAN && \
+    PJ_IOQUEUE_IMP != PJ_IOQUEUE_IMP_UWP
+    PJ_LOG(3, (THIS_FILE, "...connected UDP compliance test (%s)", title));
+    if ((status=compliance_test(cfg, PJ_TRUE)) != 0) {
+        return status;
+    }
+#endif
     PJ_LOG(3, (THIS_FILE, "....compliance test ok"));
 
 
