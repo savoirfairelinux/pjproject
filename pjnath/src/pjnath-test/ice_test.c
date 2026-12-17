@@ -2597,6 +2597,13 @@ static int tcp_mapping_run(unsigned transports, pj_uint16_t local_port)
         }
     }
     pj_bzero(&cb, sizeof(cb));
+    map->user_mapping[0].tp_type = PJ_CAND_UDP;
+    if (pj_ice_strans_create("mismatch", &cfg, comp_cnt, NULL, &cb, &ice)
+        != PJ_EINVAL)
+    {
+        rc = -12; goto done;
+    }
+    map->user_mapping[0].tp_type = PJ_CAND_TCP_ACTIVE;
     if (pj_ice_strans_create("mapped", &cfg, comp_cnt, NULL, &cb, &ice) ||
         pj_ice_strans_init_ice(ice, PJ_ICE_SESS_ROLE_CONTROLLING, NULL, NULL))
     {

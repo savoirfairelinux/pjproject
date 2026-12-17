@@ -303,6 +303,8 @@ typedef struct pj_stun_sock_cfg
     struct {
         pj_sockaddr local_addr;
         pj_sockaddr mapped_addr;
+        /** PJ_CAND_UDP for UDP, or explicitly PJ_CAND_TCP_ACTIVE or
+         * PJ_CAND_TCP_PASSIVE for a TCP transport. */
         int tp_type;
     } user_mapping[PJ_ICE_MAX_COMP];
 

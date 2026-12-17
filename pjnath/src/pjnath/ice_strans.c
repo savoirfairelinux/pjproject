@@ -273,14 +273,38 @@ typedef struct sock_user_data
 
 
 /* Validate configuration */
-static pj_status_t pj_ice_strans_cfg_check_valid(const pj_ice_strans_cfg *cfg)
+static pj_status_t pj_ice_strans_cfg_check_valid(const pj_ice_strans_cfg *cfg,
+                                                 unsigned comp_cnt)
 {
     pj_status_t status;
+    unsigned i, j;
 
     status = pj_stun_config_check_valid(&cfg->stun_cfg);
-    if (!status)
+    if (status != PJ_SUCCESS)
         return status;
 
+    if (cfg->stun_tp_cnt > PJ_ARRAY_SIZE(cfg->stun_tp) ||
+        cfg->turn_tp_cnt > PJ_ARRAY_SIZE(cfg->turn_tp))
+        return PJ_ETOOMANY;
+
+    for (i=0; i<(cfg->stun_tp_cnt ? cfg->stun_tp_cnt : 1); ++i) {
+        const pj_ice_strans_stun_cfg *tp = cfg->stun_tp_cnt ?
+                                           &cfg->stun_tp[i] : &cfg->stun;
+        if (!tp->cfg.user_mapping_cnt)
+            continue;
+        if (tp->cfg.user_mapping_cnt != comp_cnt)
+            return PJ_EINVAL;
+        for (j=0; j<comp_cnt; ++j) {
+            int type = tp->cfg.user_mapping[j].tp_type;
+            if ((tp->conn_type == PJ_STUN_TP_UDP && type == PJ_CAND_UDP) ||
+                (tp->conn_type == PJ_STUN_TP_TCP &&
+                 (type == PJ_CAND_TCP_ACTIVE || type == PJ_CAND_TCP_PASSIVE)))
+                continue;
+            PJ_LOG(3,("ice_strans.c", "Incompatible ICE mapping for transport %u "
+                      "component %u", i, j+1));
+            return PJ_EINVAL;
+        }
+    }
     return PJ_SUCCESS;
 }
 
@@ -657,6 +681,8 @@ static pj_status_t add_nat_assisted_cand(pj_ice_strans *ice_st,
 
     /* Update and commit NAT-assisted candidate. */
     pj_sockaddr_cp(&cand->addr, maddr);
+    if (cand->transport == PJ_CAND_TCP_ACTIVE)
+        pj_sockaddr_set_port(&cand->addr, 9);
     pj_sockaddr_cp(&cand->base_addr, &base_addr);
     pj_sockaddr_cp(&cand->rel_addr, laddr);
     pj_ice_calc_foundation(ice_st->pool, &cand->foundation,
@@ -1161,12 +1187,11 @@ PJ_DEF(pj_status_t) pj_ice_strans_create( const char *name,
     unsigned i;
     pj_status_t status;
 
-    status = pj_ice_strans_cfg_check_valid(cfg);
+    PJ_ASSERT_RETURN(cfg && comp_cnt && cb && p_ice_st &&
+                     comp_cnt <= PJ_ICE_MAX_COMP, PJ_EINVAL);
+    status = pj_ice_strans_cfg_check_valid(cfg, comp_cnt);
     if (status != PJ_SUCCESS)
         return status;
-
-    PJ_ASSERT_RETURN(comp_cnt && cb && p_ice_st &&
-                     comp_cnt <= PJ_ICE_MAX_COMP , PJ_EINVAL);
 
     if (name == NULL)
         name = "ice%p";
@@ -1211,7 +1236,8 @@ PJ_DEF(pj_status_t) pj_ice_strans_create( const char *name,
      * and the new setting is not, copy the value to the new setting.
      */
     if (cfg->stun_tp_cnt == 0 &&
-        (cfg->stun.server.slen || cfg->stun.max_host_cands))
+        (cfg->stun.server.slen || cfg->stun.max_host_cands ||
+         cfg->stun.cfg.user_mapping_cnt))
     {
         ice_st->cfg.stun_tp_cnt = 1;
         ice_st->cfg.stun_tp[0] = ice_st->cfg.stun;
