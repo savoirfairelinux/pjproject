@@ -16,6 +16,24 @@
       "message": "[warning] Line 2839: 🟡 The absolute deadline is captured before invoking the TCP connection callback, but this schedules a fresh full timeout after the callback returns. Any time spent in the callback is added to the allowed connect duration, so a slow callback can leave the attempt pending past its recorded deadline. Schedule only the remaining interval (`deadline - now`) or recalculate the earliest deadline when arming the timer.",
       "revId": "85109327821246e691dab5022c3c98ef9681d983",
       "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "6134bbf6_b7e1d14c",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2839,
+      "author": {
+        "id": 6
+      },
+      "writtenOn": "2026-12-17T15:42:47Z",
+      "side": 1,
+      "message": "Fixed in patch set 2. Timer arming reads the monotonic clock again and uses only the remaining time, or zero if the deadline has already passed. https://review.jami.net/c/pjproject/+/37730/2 exercises a deliberately slow connect callback.",
+      "parentUuid": "c814bbc5_709b5571",
+      "revId": "85109327821246e691dab5022c3c98ef9681d983",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
     }
   ]
 }
