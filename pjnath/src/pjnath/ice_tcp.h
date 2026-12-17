@@ -30,6 +30,18 @@ void ice_tcp_frame_turn(pj_turn_sock *sock);
 void ice_tcp_reset_turn(pj_turn_sock *sock);
 void ice_turn_cancel_relay_writes(pj_turn_sock *sock);
 
+typedef struct ice_tcp_input
+{
+    unsigned id;
+    pj_sockaddr base;
+    pj_ice_cand_transport type;
+} ice_tcp_input;
+
+pj_status_t ice_sess_rx_pkt(pj_ice_sess *ice, unsigned comp_id,
+                            unsigned transport_id, void *pkt, pj_size_t size,
+                            const pj_sockaddr_t *src, int src_len,
+                            const ice_tcp_input *input);
+
 #if PJ_HAS_TCP
 /* A checklist entry can move, and its request may have been replaced
  * before connect completes. Copy the request ID, never a check pointer.
@@ -47,11 +59,14 @@ pj_status_t ice_tcp_connect(pj_stun_sock *sock, const ice_tcp_path *path,
                             const pj_sockaddr *peer);
 pj_status_t ice_tcp_close(pj_stun_sock *sock, const pj_sockaddr *base,
                           const pj_sockaddr *peer, const pj_uint8_t *tsx_id,
-                          pj_bool_t keep);
+                          pj_bool_t keep, unsigned id);
+const ice_tcp_input *ice_tcp_current(pj_stun_sock *sock);
+pj_status_t ice_tcp_send(pj_stun_sock *sock, unsigned id, const void *pkt,
+                         unsigned len, pj_bool_t app_data);
 void ice_tcp_reset(pj_stun_sock *sock);
 void ice_tcp_event(pj_ice_sess *ice, unsigned comp_id, unsigned transport_id,
                    pj_status_t status, const pj_sockaddr_t *peer,
-                   const pj_uint8_t *tsx_id, pj_bool_t reset);
+                   const pj_uint8_t *tsx_id, pj_bool_t reset, unsigned id);
 #endif
 
 #endif

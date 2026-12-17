@@ -107,6 +107,10 @@ static void        ice_rx_data(pj_ice_sess *ice,
 
 #if PJ_HAS_TCP
 static void on_ice_destroy(pj_ice_sess *ice);
+static pj_status_t ice_tx_tcp(pj_ice_sess *ice, unsigned comp_id,
+                              unsigned transport_id, unsigned tcp_id,
+                              const void *pkt, pj_size_t size,
+                              pj_bool_t app_data);
 static pj_status_t ice_wait_tcp_connection(pj_ice_sess *ice,
 					   unsigned check_id);
 
@@ -1610,6 +1614,7 @@ PJ_DEF(pj_status_t) pj_ice_strans_init_ice(pj_ice_strans *ice_st,
     ice_cb.on_tx_pkt = &ice_tx_pkt;
 #if PJ_HAS_TCP
     ice_cb.wait_tcp_connection      = &ice_wait_tcp_connection;
+    ice_cb.on_tx_tcp = &ice_tx_tcp;
     ice_cb.reconnect_tcp_connection = &ice_wait_tcp_connection;
     ice_cb.close_tcp_connection     = &ice_close_tcp_connection;
     ice_cb.on_ice_destroy           = &on_ice_destroy;
@@ -2713,11 +2718,34 @@ static void tcp_notify(pj_stun_sock *sock, pj_status_t status,
         return;
     st = data->comp->ice_st;
     if (st && st->ice) {
+        const ice_tcp_input *input = status == PJ_SUCCESS ?
+                                     ice_tcp_current(sock) : NULL;
         pj_grp_lock_add_ref(st->grp_lock);
         ice_tcp_event(st->ice, data->comp->comp_id, data->transport_id,
-                      status, peer, tsx_id, reset);
+                      status, peer, tsx_id, reset, input ? input->id : 0);
         pj_grp_lock_dec_ref(st->grp_lock);
     }
+}
+
+static pj_status_t ice_tx_tcp(pj_ice_sess *ice, unsigned comp_id,
+                              unsigned transport_id, unsigned tcp_id,
+                              const void *pkt, pj_size_t size,
+                              pj_bool_t app_data)
+{
+    pj_ice_strans *st = (pj_ice_strans*)ice->user_data;
+    unsigned idx = GET_TP_IDX(transport_id);
+    pj_status_t status = PJ_EINVALIDOP;
+
+    pj_grp_lock_acquire(st->grp_lock);
+    if (st->ice == ice && !st->destroy_req && comp_id <= st->comp_cnt &&
+        idx < st->cfg.stun_tp_cnt && GET_TP_TYPE(transport_id) == TP_STUN)
+    {
+        pj_stun_sock *sock = st->comp[comp_id-1]->stun[idx].sock;
+        if (sock)
+            status = ice_tcp_send(sock, tcp_id, pkt, (unsigned)size, app_data);
+    }
+    pj_grp_lock_release(st->grp_lock);
+    return status;
 }
 
 static pj_stun_sock *tcp_check_sock(pj_ice_sess *ice,
@@ -2759,7 +2787,7 @@ static pj_status_t ice_close_tcp_connection(pj_ice_sess *ice, unsigned id)
         return PJ_EINVALIDOP;
     return ice_tcp_close(sock, &check->lcand->base_addr,
                          &check->rcand->addr, check->tdata->msg->hdr.tsx_id,
-                         PJ_FALSE);
+                         PJ_FALSE, 0);
 }
 
 static void close_tcp_peers(pj_ice_strans *ice_st, pj_bool_t keep_selected)
@@ -2793,9 +2821,9 @@ static void close_tcp_peers(pj_ice_strans *ice_st, pj_bool_t keep_selected)
             } else if (pair && pair->lcand->transport_id ==
                                CREATE_TP_ID(TP_STUN, j)) {
                 ice_tcp_close(sock, &pair->lcand->base_addr,
-                              &pair->rcand->addr, NULL, PJ_TRUE);
+                              &pair->rcand->addr, NULL, PJ_TRUE, pair->tcp_id);
             } else {
-                ice_tcp_close(sock, NULL, NULL, NULL, PJ_TRUE);
+                ice_tcp_close(sock, NULL, NULL, NULL, PJ_TRUE, 0);
             }
         }
     }
@@ -2864,11 +2892,13 @@ static pj_bool_t stun_on_rx_data(pj_stun_sock *stun_sock,
 
     } else {
 
-        /* Hand over the packet to ICE session */
-        status = pj_ice_sess_on_rx_pkt(comp->ice_st->ice, comp->comp_id,
-                                       data->transport_id,
-                                       pkt, pkt_len,
-                                       src_addr, addr_len);
+        const ice_tcp_input *input = NULL;
+#if PJ_HAS_TCP
+        input = ice_tcp_current(stun_sock);
+#endif
+        status = ice_sess_rx_pkt(ice_st->ice, comp->comp_id,
+                                 data->transport_id, pkt, pkt_len,
+                                 src_addr, addr_len, input);
 
         if (status != PJ_SUCCESS) {
             ice_st_perror(comp->ice_st, "Error processing packet",

@@ -123,6 +123,8 @@ typedef struct stun_data
     pj_ice_sess         *ice;
     unsigned             comp_id;
     pj_ice_sess_comp    *comp;
+    const ice_tcp_input *input;
+    unsigned             rx_transport_id;
 } stun_data;
 
 
@@ -1500,6 +1502,7 @@ static void ice_keep_alive(pj_ice_sess *ice, pj_bool_t send_now)
         /* Need the transport_id */
         msg_data = PJ_POOL_ZALLOC_T(tdata->pool, pj_ice_msg_data);
         msg_data->transport_id = the_check->lcand->transport_id;
+        msg_data->tcp_id = the_check->tcp_id;
 
         /* RFC 5245 Section 10:
          * The Binding Indication SHOULD contain the FINGERPRINT attribute
@@ -2528,6 +2531,7 @@ static pj_status_t add_rcand_and_update_checklist(
             chk->lcand = lcand;
             chk->rcand = rcand;
             chk->prio = prio;
+            chk->tcp_id = 0;
             chk->state = PJ_ICE_SESS_CHECK_STATE_FROZEN;
             chk->tdata = NULL;
             chk->nominating = PJ_FALSE;
@@ -2846,6 +2850,7 @@ static pj_status_t send_connectivity_check(pj_ice_sess *ice,
     lcand = check->lcand;
     rcand = check->rcand;
     comp  = find_comp(ice, lcand->comp_id);
+    msg_data->tcp_id = check->tcp_id;
 
     /* Note that USERNAME and MESSAGE-INTEGRITY will be added by the
      * STUN session.
@@ -3421,8 +3426,13 @@ static pj_status_t on_stun_send_msg(pj_stun_session *sess,
         return PJ_EINVALIDOP;
     }
 
-    status = (*ice->cb.on_tx_pkt)(ice, sd->comp_id, msg_data->transport_id,
-                                  pkt, pkt_size, dst_addr, addr_len, PJ_FALSE);
+    if (msg_data->tcp_id && ice->cb.on_tx_tcp) {
+        status = ice->cb.on_tx_tcp(ice, sd->comp_id, msg_data->transport_id,
+                                   msg_data->tcp_id, pkt, pkt_size, PJ_FALSE);
+    } else {
+        status = ice->cb.on_tx_pkt(ice, sd->comp_id, msg_data->transport_id,
+                                   pkt, pkt_size, dst_addr, addr_len, PJ_FALSE);
+    }
 
     pj_grp_lock_release(ice->grp_lock);
     return status;
@@ -3443,7 +3453,7 @@ static pj_bool_t may_retry_tcp(pj_status_t status)
 
 void ice_tcp_event(pj_ice_sess *ice, unsigned comp_id, unsigned transport_id,
                    pj_status_t status, const pj_sockaddr_t *peer,
-                   const pj_uint8_t *tsx_id, pj_bool_t reset)
+                   const pj_uint8_t *tsx_id, pj_bool_t reset, unsigned id)
 {
     pj_ice_sess_check *check = NULL;
     unsigned i, index = 0;
@@ -3479,6 +3489,7 @@ void ice_tcp_event(pj_ice_sess *ice, unsigned comp_id, unsigned transport_id,
 
     if (status == PJ_SUCCESS) {
         pj_ice_msg_data *msg = (pj_ice_msg_data*)check->tdata->token;
+        check->tcp_id = id;
         msg->data.req.ckid = index;
         status = send_connectivity_check(ice, &ice->clist, index,
                                          check->nominated, msg);
@@ -3534,7 +3545,7 @@ done:
 void ice_sess_on_peer_connection(pj_ice_sess *ice, pj_uint8_t transport_id,
                                  pj_status_t status, pj_sockaddr_t *peer)
 {
-    ice_tcp_event(ice, 0, transport_id, status, peer, NULL, PJ_FALSE);
+    ice_tcp_event(ice, 0, transport_id, status, peer, NULL, PJ_FALSE, 0);
 }
 
 void ice_sess_on_peer_reset_connection(pj_ice_sess *ice,
@@ -3542,7 +3553,7 @@ void ice_sess_on_peer_reset_connection(pj_ice_sess *ice,
                                        pj_sockaddr_t *peer)
 {
     ice_tcp_event(ice, 0, transport_id, PJ_STATUS_FROM_OS(OSERR_ECONNRESET),
-                  peer, NULL, PJ_TRUE);
+                  peer, NULL, PJ_TRUE, 0);
 }
 #endif
 
@@ -3602,6 +3613,15 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
         return;
     }
     check = &clist->checks[ckid];
+
+    if (response && check->tcp_id) {
+        stun_data *sd = pj_stun_session_get_user_data(stun_sess);
+        if (!sd->input || sd->input->id != check->tcp_id ||
+            sd->rx_transport_id != check->lcand->transport_id)
+        {
+            status = PJNATH_EICEINSRCADDR;
+        }
+    }
 
     /* Check if ICE has been completed */
     if (ice->is_complete) {
@@ -3933,6 +3953,7 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
     }
 
     /* Update valid check and nominated check for the component */
+    new_check->tcp_id = check->tcp_id;
     update_comp_check(ice, new_check->lcand->comp_id, new_check);
 
     /* Sort valid_list (must do so after update_comp_check(), otherwise
@@ -4147,6 +4168,7 @@ static pj_status_t on_stun_rx_request(pj_stun_session *sess,
     /* Create a msg_data to be associated with this response */
     msg_data = PJ_POOL_ZALLOC_T(tdata->pool, pj_ice_msg_data);
     msg_data->transport_id = ((pj_ice_msg_data*)token)->transport_id;
+    msg_data->tcp_id = sd->input ? sd->input->id : 0;
     msg_data->has_req_data = PJ_FALSE;
 
     /* Send the response */
@@ -4174,6 +4196,11 @@ static pj_status_t on_stun_rx_request(pj_stun_session *sess,
     /* Init rcheck */
     rcheck->comp_id = sd->comp_id;
     rcheck->transport_id = ((pj_ice_msg_data*)token)->transport_id;
+    rcheck->tcp_id = sd->input ? sd->input->id : 0;
+    if (sd->input) {
+        rcheck->tcp_base = sd->input->base;
+        rcheck->tcp_type = sd->input->type;
+    }
     rcheck->src_addr_len = source_addr_len;
     pj_sockaddr_cp(&rcheck->src_addr, source_addr);
     rcheck->use_candidate = (uc_attr != NULL);
@@ -4222,7 +4249,10 @@ static void handle_incoming_check(pj_ice_sess *ice,
     for (i=0; i<ice->lcand_cnt; ++i) {
         pj_ice_sess_cand *c = &ice->lcand[i];
         if (c->comp_id != rcheck->comp_id ||
-            c->transport_id != rcheck->transport_id)
+            c->transport_id != rcheck->transport_id ||
+            (rcheck->tcp_id &&
+             (c->transport != rcheck->tcp_type ||
+              pj_sockaddr_cmp(&c->base_addr, &rcheck->tcp_base) != 0)))
         {
             continue;
         }
@@ -4248,6 +4278,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
             pj_ice_sess_check *c = &ice->clist.checks[i];
             if (c->lcand->comp_id == rcheck->comp_id &&
                 c->lcand->transport_id == rcheck->transport_id &&
+                c->tcp_id == rcheck->tcp_id &&
                 (c->state == PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS ||
                  c->state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED ||
                  c->nominating) &&
@@ -4318,7 +4349,8 @@ static void handle_incoming_check(pj_ice_sess *ice,
      */
     for (i=0; i<ice->clist.count; ++i) {
         pj_ice_sess_check *c = &ice->clist.checks[i];
-        if (c->lcand == lcand && c->rcand == rcand)
+        if (c->lcand == lcand && c->rcand == rcand &&
+            c->tcp_id == rcheck->tcp_id)
             break;
     }
 
@@ -4404,6 +4436,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
                 for (j=0; j<ice->valid_list.count; ++j) {
                     pj_ice_sess_check *vc = &ice->valid_list.checks[j];
                     if (vc->lcand->transport_id == c->lcand->transport_id &&
+                        vc->tcp_id == c->tcp_id &&
                         vc->rcand == c->rcand)
                     {
                         /* Set nominated flag */
@@ -4446,6 +4479,7 @@ static void handle_incoming_check(pj_ice_sess *ice,
         c->prio = CALC_CHECK_PRIO(ice, lcand, rcand);
         c->state = PJ_ICE_SESS_CHECK_STATE_WAITING;
         c->nominated = rcheck->use_candidate;
+        c->tcp_id = rcheck->tcp_id;
         c->err_code = PJ_SUCCESS;
         c->tdata = NULL;
         c->nominating = PJ_FALSE;
@@ -4534,6 +4568,7 @@ PJ_DEF(pj_status_t) pj_ice_sess_send_data(pj_ice_sess *ice,
     pj_ice_sess_comp *comp;
     pj_ice_sess_cand *cand;
     pj_uint8_t transport_id;
+    unsigned tcp_id;
     pj_sockaddr addr;
     pj_grp_lock_t *grp_lock;
     pj_ice_sess_cb cb;
@@ -4569,6 +4604,7 @@ PJ_DEF(pj_status_t) pj_ice_sess_send_data(pj_ice_sess *ice,
 
     cand = comp->valid_check->lcand;
     transport_id = cand->transport_id;
+    tcp_id = comp->valid_check->tcp_id;
     pj_sockaddr_cp(&addr, &comp->valid_check->rcand->addr);
 
     /* Release the mutex now to avoid deadlock (see ticket #1451),
@@ -4582,11 +4618,13 @@ PJ_DEF(pj_status_t) pj_ice_sess_send_data(pj_ice_sess *ice,
 
     PJ_RACE_ME(5);
 
-    status = (*cb.on_tx_pkt)(ice, comp_id, transport_id,
-                             data, data_len,
-                             &addr,
-                             pj_sockaddr_get_len(&addr),
-                             PJ_TRUE);
+    if (tcp_id && cb.on_tx_tcp) {
+        status = cb.on_tx_tcp(ice, comp_id, transport_id, tcp_id, data,
+                              data_len, PJ_TRUE);
+    } else {
+        status = cb.on_tx_pkt(ice, comp_id, transport_id, data, data_len,
+                              &addr, pj_sockaddr_get_len(&addr), PJ_TRUE);
+    }
 
     pj_grp_lock_dec_ref(grp_lock);
 
@@ -4602,6 +4640,15 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
                                           pj_size_t pkt_size,
                                           const pj_sockaddr_t *src_addr,
                                           int src_addr_len)
+{
+    return ice_sess_rx_pkt(ice, comp_id, transport_id, pkt, pkt_size,
+                           src_addr, src_addr_len, NULL);
+}
+
+pj_status_t ice_sess_rx_pkt(pj_ice_sess *ice, unsigned comp_id,
+                            unsigned transport_id, void *pkt,
+                            pj_size_t pkt_size, const pj_sockaddr_t *src_addr,
+                            int src_addr_len, const ice_tcp_input *input)
 {
     pj_status_t status = PJ_SUCCESS;
     pj_ice_sess_comp *comp;
@@ -4646,9 +4693,17 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
                                PJ_STUN_IS_DATAGRAM |
                                  PJ_STUN_NO_FINGERPRINT_CHECK);
     if (status == PJ_SUCCESS) {
+        stun_data *sd = pj_stun_session_get_user_data(comp->stun_sess);
+        const ice_tcp_input *saved = sd->input;
+        unsigned saved_id = sd->rx_transport_id;
+
+        sd->input = input;
+        sd->rx_transport_id = transport_id;
         status = pj_stun_session_on_rx_pkt(comp->stun_sess, pkt, pkt_size,
                                            PJ_STUN_IS_DATAGRAM, msg_data,
                                            NULL, src_addr, src_addr_len);
+        sd->input = saved;
+        sd->rx_transport_id = saved_id;
         if (status != PJ_SUCCESS) {
             pj_strerror(status, ice->tmp.errmsg, sizeof(ice->tmp.errmsg));
             LOG4((ice->obj_name, "Error processing incoming message: %s",
@@ -4659,6 +4714,13 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
         /* Not a STUN packet. Check the source address while the session
          * is still locked, then call application's callback.
          */
+        if (input && comp->valid_check &&
+            (comp->valid_check->tcp_id != input->id ||
+             comp->valid_check->lcand->transport_id != transport_id))
+        {
+            pj_grp_lock_release(ice->grp_lock);
+            return PJNATH_EICEINSRCADDR;
+        }
         if (ice->opt.check_src_addr) {
             pj_bool_t check_addr = PJ_TRUE;
             pj_sockaddr *raddr = &comp->rcand_check_addr;

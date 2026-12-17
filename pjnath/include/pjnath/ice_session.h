@@ -339,6 +339,7 @@ typedef struct pj_ice_msg_data
 {
     /** Transport ID for this message */
     unsigned    transport_id;
+    unsigned    tcp_id;         /**< Direct TCP stream, or zero. */
 
     /** Flag to indicate whether data.req contains data */
     pj_bool_t   has_req_data;
@@ -438,6 +439,7 @@ struct pj_ice_sess_check
      * Foundation index, referring to foundation array defined in checklist.
      */
     int                  foundation_idx;
+    unsigned             tcp_id;    /**< Direct TCP stream, or zero. */
 
     /**
      * Check priority.
@@ -593,6 +595,14 @@ typedef struct pj_ice_sess_cb
                              unsigned dst_addr_len,
                              pj_bool_t app_data);
 
+    /** Send on a specific direct TCP connection, not just to a peer
+     * address. Used by the ICE stream transport for established paths.
+     */
+    pj_status_t (*on_tx_tcp)(pj_ice_sess *ice, unsigned comp_id,
+                             unsigned transport_id, unsigned tcp_id,
+                             const void *pkt, pj_size_t size,
+                             pj_bool_t app_data);
+
     /**
      * A mandatory callback which will be called by the ICE session when
      * it receives packet which is not part of ICE negotiation.
@@ -686,6 +696,9 @@ typedef struct pj_ice_rx_check
 
     unsigned             comp_id;       /**< Component ID.              */
     unsigned             transport_id;  /**< Transport ID.              */
+    unsigned             tcp_id;        /**< Direct TCP stream, or zero.*/
+    pj_sockaddr          tcp_base;      /**< Base of TCP connection.    */
+    pj_ice_cand_transport tcp_type;     /**< Local TCP direction.       */
 
     pj_sockaddr          src_addr;      /**< Source address of request  */
     unsigned             src_addr_len;  /**< Length of src address.     */

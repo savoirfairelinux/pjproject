@@ -3210,6 +3210,7 @@ done:
 struct tcp_connect_results
 {
     unsigned connected;
+    unsigned stream_id;
     pj_status_t error;
     unsigned received;
     unsigned sent;
@@ -3262,8 +3263,15 @@ static void tcp_test_notify(pj_stun_sock *sock, pj_status_t status,
             results->error = status;
         else if (tsx_id[0] > 1)
             results->error = PJ_EINVAL;
-        else
+        else {
+            const ice_tcp_input *input = ice_tcp_current(sock);
+            if (!input || !input->id) {
+                results->error = PJ_EINVAL;
+                return;
+            }
+            results->stream_id = input->id;
             results->connected |= 1U << tsx_id[0];
+        }
     }
 }
 
@@ -3344,6 +3352,44 @@ static int tcp_same_path_run(void)
         results.sent != expected_sent)
     {
         rc = -16; goto done;
+    }
+    /* Distinct local bases can reach the same remote listener. Route to
+     * the second stream before pruning, then reject its stale sibling.
+     */
+    {
+        unsigned first = results.stream_id;
+        pj_sockaddr peer = results.peer;
+        pj_status_t status;
+        pj_uint8_t bytes[8];
+
+        pj_sockaddr_set_port(&path.base, 12345);
+        status = ice_tcp_connect(client, &path, &info.bound_addr);
+        if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+            rc = -18; goto done;
+        }
+        for (i=0; i<100 && results.stream_id == first; ++i)
+            poll_events(&app.stun_cfg, 20, PJ_FALSE);
+        if (results.stream_id == first || results.error) {
+            rc = -19; goto done;
+        }
+        results.received = 0;
+        pj_memset(bytes, 1, sizeof(bytes));
+        status = ice_tcp_send(client, results.stream_id, bytes, sizeof(bytes),
+                              PJ_TRUE);
+        if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+            rc = -20; goto done;
+        }
+        for (i=0; i<100 && !results.received; ++i)
+            poll_events(&app.stun_cfg, 20, PJ_FALSE);
+        if (results.error || !results.received ||
+            !pj_sockaddr_cmp(&results.peer, &peer) ||
+            ice_tcp_close(client, NULL, NULL, NULL, PJ_TRUE,
+                          results.stream_id) != PJ_SUCCESS ||
+            ice_tcp_send(client, first, bytes, sizeof(bytes), PJ_TRUE) !=
+                PJ_ENOTFOUND)
+        {
+            rc = -21; goto done;
+        }
     }
     pj_stun_sock_destroy(client);
     client = NULL;
@@ -3449,7 +3495,7 @@ int ice_tcp_connect_test(void)
      * the new check, even when the remote endpoint and transport match.
      */
     ice_tcp_event(a.ice, 1, second->lcand->transport_id, PJ_SUCCESS,
-                  &b.addr, first->tdata->msg->hdr.tsx_id, PJ_FALSE);
+                  &b.addr, first->tdata->msg->hdr.tsx_id, PJ_FALSE, 0);
     if (!pj_list_empty(&t.txq) ||
         second->state != PJ_ICE_SESS_CHECK_STATE_PENDING)
     {
