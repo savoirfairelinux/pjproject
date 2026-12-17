@@ -30,8 +30,11 @@
  * Android native build: no JVM or JNI-backed devices.
  */
 #if defined(__ANDROID__)
-#undef  PJ_ANDROID
-#define PJ_ANDROID                              0
+#ifndef PJ_ANDROID
+#define PJ_ANDROID                              1
+#endif
+#undef  PJ_ANDROID_HAS_JNI
+#define PJ_ANDROID_HAS_JNI                      0
 #undef  PJ_JNI_HAS_JNI_ONLOAD
 #define PJ_JNI_HAS_JNI_ONLOAD                   0
 #undef  PJMEDIA_AUDIO_DEV_HAS_ANDROID_JNI
@@ -44,7 +47,6 @@
 #define PJMEDIA_VIDEO_DEV_HAS_ANDROID_OPENGL    0
 #undef  PJMEDIA_VIDEO_DEV_HAS_OPENGL_ES
 #define PJMEDIA_VIDEO_DEV_HAS_OPENGL_ES         0
-#define PJMEDIA_VID_DEV_INFO_FMT_CNT            128
 #endif
 
 /*

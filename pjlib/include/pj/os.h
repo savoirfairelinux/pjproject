@@ -353,8 +353,8 @@ PJ_DECL(int) pj_thread_get_prio(pj_thread_t *thread);
  * value range, which can be retrieved with #pj_thread_get_prio_min() and
  * #pj_thread_get_prio_max() functions.
  *
- * For Android, this function will only set the priority of the calling thread
- * (the thread param must be set to NULL or the calling thread handle).
+ * On Android, NULL selects the calling thread. If PJ_ANDROID_HAS_JNI is
+ * enabled, only the priority of the calling thread may be set.
  *
  * @param thread        Thread handle.
  * @param prio          New priority to be set to the thread.
@@ -514,8 +514,7 @@ PJ_DECL(pj_status_t) pj_thread_get_stack_info(pj_thread_t *thread,
  * @ingroup PJ_OS
  * @{
  * Functionalities specific to JNI.
- * Currently only implemented on Android OS, but may be extended to other
- * platforms in the future.
+ * Only available on Android when PJ_ANDROID_HAS_JNI is enabled.
  *
  */
 

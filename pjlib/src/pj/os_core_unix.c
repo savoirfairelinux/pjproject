@@ -83,7 +83,7 @@
 #define SIGNATURE1  0xDEAFBEEF
 #define SIGNATURE2  0xDEADC0DE
 
-#if defined(PJ_ANDROID) && PJ_ANDROID != 0
+#if PJ_ANDROID_HAS_JNI
 
 #include <jni.h>
 
@@ -100,7 +100,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
 
 #endif /* PJ_JNI_HAS_JNI_ONLOAD */
 
-#endif /* PJ_ANDROID */
+#endif /* PJ_ANDROID_HAS_JNI */
 
 struct pj_thread_t
 {
@@ -409,9 +409,8 @@ PJ_DEF(pj_bool_t) pj_thread_is_registered(void)
  * A cool solution would be to port (if possible) the code from the
  * android os regarding set_sched groups.
  */
-#if defined(PJ_ANDROID) && PJ_ANDROID != 0
+#if PJ_ANDROID_HAS_JNI
 
-#include <jni.h>
 #include <sys/resource.h>
 #include <sys/system_properties.h>
 
@@ -522,7 +521,7 @@ PJ_DEF(int) pj_thread_get_prio(pj_thread_t *thread)
 #endif
 }
 
-#if PJ_HAS_THREADS && (!defined(PJ_ANDROID) || PJ_ANDROID == 0)
+#if PJ_HAS_THREADS && !PJ_ANDROID_HAS_JNI
 static pj_status_t set_prio(pj_thread_t *thread, int prio, 
                             pj_bool_t max_policy)
 {
@@ -544,7 +543,7 @@ static pj_status_t set_prio(pj_thread_t *thread, int prio,
 
     return PJ_SUCCESS;    
 }
-#endif /* PJ_HAS_THREADS && !PJ_ANDROID */
+#endif /* PJ_HAS_THREADS && !PJ_ANDROID_HAS_JNI */
 
 /*
  * Set the thread priority.
@@ -553,13 +552,21 @@ PJ_DEF(pj_status_t) pj_thread_set_prio(pj_thread_t *thread,  int prio)
 {
 #if PJ_HAS_THREADS
 
-#if defined(PJ_ANDROID) && PJ_ANDROID != 0
+#if PJ_ANDROID_HAS_JNI
 
     PJ_ASSERT_RETURN(thread==NULL || thread==pj_thread_this(), PJ_EINVAL);
     return set_android_thread_priority(prio);
 
 #  else
     pj_status_t status = PJ_EUNKNOWN;
+
+#   if defined(PJ_ANDROID) && PJ_ANDROID != 0
+    if (!thread) {
+        thread = pj_thread_this();
+        if (!thread)
+            return PJ_EINVALIDOP;
+    }
+#   endif
 
     if (prio > 0)
         status = set_prio(thread, prio, PJ_TRUE);
@@ -568,7 +575,7 @@ PJ_DEF(pj_status_t) pj_thread_set_prio(pj_thread_t *thread,  int prio)
         status = set_prio(thread, prio, PJ_FALSE);
 
     return status;
-#  endif /* PJ_ANDROID */
+#  endif /* PJ_ANDROID_HAS_JNI */
 
 #else
     /* Unsupported without threads, and reported through the return value

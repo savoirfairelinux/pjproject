@@ -1520,6 +1520,22 @@
 #endif
 
 
+/**
+ * Build the Android JVM helpers and Java thread priority support.
+ * Native-only applications can disable these without losing Android
+ * platform features such as suspend-aware timestamps. Disable any
+ * JNI-dependent media devices in that configuration as well.
+ *
+ * Default: enabled for Android
+ */
+#ifndef PJ_ANDROID_HAS_JNI
+#  if defined(PJ_ANDROID) && PJ_ANDROID != 0
+#    define PJ_ANDROID_HAS_JNI              1
+#  else
+#    define PJ_ANDROID_HAS_JNI              0
+#  endif
+#endif
+
 /* Specify if JNI_OnLoad() will be defined in the library. If enabled,
  * PJSIP will set the Java Virtual Machine (JVM) inside JNI_OnLoad().
  *
@@ -1527,10 +1543,10 @@
  * you can disable this if the implementation is already defined somewhere
  * else. Then you can set the JVM using the API pj_jni_set_jvm() instead.
  *
- * Default: enabled for Android
+ * Default: enabled when PJ_ANDROID_HAS_JNI is enabled
  */
 #ifndef PJ_JNI_HAS_JNI_ONLOAD
-#  define PJ_JNI_HAS_JNI_ONLOAD             PJ_ANDROID
+#  define PJ_JNI_HAS_JNI_ONLOAD             PJ_ANDROID_HAS_JNI
 #endif
 
 /**
