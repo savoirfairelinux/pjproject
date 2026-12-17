@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "478ef93d_5df98840",
+        "filename": "pjlib/src/pj/ioqueue_common_abs.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1352,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:26:52Z",
+      "side": 1,
+      "message": "[warning] Line 1352: 🟡 The fast-track path calls `pj_sock_sendto()` before the family and maximum-length checks below. Thus malformed addresses can reach the OS unvalidated, and callers may get platform-specific socket errors instead of `PJ_EINVAL`. Validate the address family and full length before attempting either immediate or queued sends.",
+      "revId": "21b6f33ec7db78014f9e204908c5a731042f58f0",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
