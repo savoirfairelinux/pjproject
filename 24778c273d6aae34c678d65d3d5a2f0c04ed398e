@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "f8e0d96e_2f89171b",
+        "filename": "pjnath/src/pjnath-test/server.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 99,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-17T21:29:01Z",
+      "side": 1,
+      "message": "[warning] Line 99: 🟡 Each datagram adds a key and payload to `srv-\u003epool`, which is only released when the entire test server is destroyed. This retains storage even when `sendto` completes synchronously, so sustained TURN relaying grows memory in proportion to total traffic. Reclaim per-send storage on completion (and immediately on synchronous success or error), or otherwise bound its lifetime.",
+      "revId": "24778c273d6aae34c678d65d3d5a2f0c04ed398e",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
