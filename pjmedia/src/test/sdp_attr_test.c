@@ -475,6 +475,15 @@ static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
                    {rc = -424; goto done;});
         PJ_TEST_EQ(m->desc.port, pj_sockaddr_get_port(&c[i].addr), NULL,
                    {rc = -425; goto done;});
+        if (components == 2) {
+            pjmedia_sdp_rtcp_attr rtcp;
+            a = pjmedia_sdp_media_find_attr2(m, "rtcp", NULL);
+            PJ_TEST_NOT_NULL(a, NULL, {rc = -480; goto done;});
+            PJ_TEST_SUCCESS(pjmedia_sdp_attr_get_rtcp(a, &rtcp), NULL,
+                            {rc = -481; goto done;});
+            PJ_TEST_EQ(rtcp.port, pj_sockaddr_get_port(&c[2+i].addr), NULL,
+                       {rc = -482; goto done;});
+        }
         if (!i)
             offer = sdp;
     }
@@ -509,6 +518,16 @@ static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
         pjmedia_transport_info_init(&info);
         PJ_TEST_SUCCESS(pjmedia_transport_get_info(tp[1-i], &info), NULL,
                         {rc = -440; goto done;});
+        if (components == 2) {
+            pjmedia_sdp_media *remote = wire[1-i]->media[0];
+            pjmedia_sdp_rtcp_attr rtcp;
+            pjmedia_sdp_attr *a = pjmedia_sdp_media_find_attr2(remote, "rtcp",
+                                                               NULL);
+            PJ_TEST_SUCCESS(pjmedia_sdp_attr_get_rtcp(a, &rtcp), NULL,
+                            {rc = -483; goto done;});
+            pj_sockaddr_set_port(&si->rtp_addr_name, remote->desc.port);
+            pj_sockaddr_set_port(&si->rtcp_addr_name, (pj_uint16_t)rtcp.port);
+        }
         PJ_TEST_SUCCESS(pjmedia_transport_attach(tp[i], &received[i],
                         &si->rtp_addr_name, &si->rtcp_addr_name,
                         pj_sockaddr_get_len(&si->rtp_addr_name),
@@ -552,6 +571,22 @@ static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
                                                   "connection", NULL);
         PJ_TEST_TRUE(connection && !pj_strcmp2(&connection->value, "existing"),
                      NULL, {rc = -434; goto done;});
+        if (components == 2) {
+            pj_ice_sess_cand pair[2];
+            unsigned count = PJ_ARRAY_SIZE(pair);
+            pjmedia_sdp_rtcp_attr rtcp;
+            pjmedia_sdp_attr *a = pjmedia_sdp_media_find_attr2(
+                                      updated[i]->media[0], "rtcp", NULL);
+            PJ_TEST_SUCCESS(pjmedia_ice_trickle_decode_sdp(updated[i], 0,
+                            NULL, NULL, NULL, &count, pair, NULL), NULL,
+                            {rc = -484; goto done;});
+            PJ_TEST_EQ(count, 2, NULL, {rc = -485; goto done;});
+            PJ_TEST_NOT_NULL(a, NULL, {rc = -486; goto done;});
+            PJ_TEST_SUCCESS(pjmedia_sdp_attr_get_rtcp(a, &rtcp), NULL,
+                            {rc = -487; goto done;});
+            PJ_TEST_EQ(rtcp.port, pj_sockaddr_get_port(&pair[1].addr),
+                       NULL, {rc = -488; goto done;});
+        }
     }
 done:
     for (i=0; i<2; ++i) {

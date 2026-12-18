@@ -971,6 +971,21 @@ static pj_status_t encode_ice_mismatch(pj_pool_t *sdp_pool,
 }
 
 
+static pj_status_t set_rtcp_default(pj_pool_t *pool, pjmedia_sdp_media *m,
+                                    const pj_ice_sess_cand *cand)
+{
+    pj_sockaddr addr = cand->addr;
+    pjmedia_sdp_attr *attr;
+
+    if (cand->transport == PJ_CAND_TCP_ACTIVE)
+        pj_sockaddr_set_port(&addr, 9);
+    attr = pjmedia_sdp_attr_create_rtcp(pool, &addr);
+    if (!attr)
+        return PJMEDIA_SDP_EINRTCP;
+    pjmedia_sdp_media_remove_all_attr(m, "rtcp");
+    return pjmedia_sdp_media_add_attr(m, attr);
+}
+
 /* Encode ICE information in SDP */
 static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
                                          pj_pool_t *sdp_pool,
@@ -1019,7 +1034,6 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
         const pj_ice_sess_check *check;
         char *attr_buf;
         pjmedia_sdp_conn *conn;
-        pjmedia_sdp_attr *a_rtcp;
         pj_str_t rem_cand;
         unsigned comp;
 
@@ -1057,21 +1071,11 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
         conn->addr.slen = pj_ansi_strlen(conn->addr.ptr);
         m->desc.port = pj_sockaddr_get_port(&check->lcand->addr);
 
-        /* Override address RTCP attribute if it's present */
-        if (comp_cnt == 2 &&
-            (check = pj_ice_strans_get_valid_pair(tp_ice->ice_st, 
-                                                  COMP_RTCP)) != NULL &&
-            (a_rtcp = pjmedia_sdp_attr_find(m->attr_count, m->attr, 
-                                            &STR_RTCP, 0)) != NULL) 
-        {
-            pj_sockaddr rtcp = check->lcand->addr;
-            if (check->lcand->transport == PJ_CAND_TCP_ACTIVE)
-                pj_sockaddr_set_port(&rtcp, 9);
-            pjmedia_sdp_attr_remove(&m->attr_count, m->attr, a_rtcp);
-            a_rtcp = pjmedia_sdp_attr_create_rtcp(sdp_pool, &rtcp);
-            if (!a_rtcp)
-                return PJMEDIA_SDP_EINRTCP;
-            status = pjmedia_sdp_media_add_attr(m, a_rtcp);
+        if (comp_cnt == 2) {
+            check = pj_ice_strans_get_valid_pair(tp_ice->ice_st, COMP_RTCP);
+            if (!check)
+                return PJ_EBUG;
+            status = set_rtcp_default(sdp_pool, m, check->lcand);
             if (status != PJ_SUCCESS)
                 return status;
         }
@@ -2105,6 +2109,29 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
             goto placeholder;
         def = cands[i];
     }
+    /* Before nomination, the default RTCP listener may have the wrong
+     * direction for the answer. After nomination use the actual pair. */
+    if (!existing &&
+        pj_ice_strans_get_running_comp_cnt(tp_ice->ice_st) >= COMP_RTCP &&
+        (!rem || tp_ice->rem_offer_state.match_comp_cnt >= COMP_RTCP))
+    {
+        cnt = PJ_ARRAY_SIZE(cands);
+        status = pj_ice_strans_enum_cands(tp_ice->ice_st, COMP_RTCP, &cnt,
+                                          cands);
+        if (status != PJ_SUCCESS)
+            return status;
+        for (i=0; i<cnt; ++i) {
+            if (cands[i].transport == required &&
+                cands[i].addr.addr.sa_family == def.addr.addr.sa_family &&
+                pj_sockaddr_has_addr(&cands[i].addr))
+                break;
+        }
+        if (i == cnt)
+            goto placeholder;
+        status = set_rtcp_default(pool, m, &cands[i]);
+        if (status != PJ_SUCCESS)
+            return status;
+    }
     if (!m->conn) {
         m->conn = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_conn);
         m->conn->net_type = pj_str("IN");
@@ -2137,6 +2164,7 @@ static pj_status_t encode_tcp_default(struct transport_ice *tp_ice,
     return pjmedia_sdp_media_add_attr(m, a);
 
 placeholder:
+    pjmedia_sdp_media_remove_all_attr(m, "rtcp");
     if (!m->conn) {
         m->conn = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_conn);
         m->conn->net_type = pj_str("IN");
@@ -2679,10 +2707,18 @@ static pj_status_t transport_attach2  (pjmedia_transport *tp,
     if (tp->grp_lock)
         pj_grp_lock_release(tp->grp_lock);
 
-    /* Check again if we are multiplexing RTP & RTCP. */
-    tp_ice->use_rtcp_mux = (pj_sockaddr_has_addr(&att_param->rem_addr) &&
-                            pj_sockaddr_cmp(&att_param->rem_addr,
-                                            &att_param->rem_rtcp) == 0);
+    /* Active TCP candidates for both components use discard port 9.
+     * In that case rely on SDP rtcp-mux negotiation, not address equality.
+     */
+    if (!pj_sockaddr_has_addr(&att_param->rem_addr)) {
+        if (!pj_ice_strans_has_sess(tp_ice->ice_st))
+            tp_ice->use_rtcp_mux = PJ_FALSE;
+    } else if (pj_sockaddr_get_port(&att_param->rem_addr) != 9 ||
+               !pj_ice_strans_has_sess(tp_ice->ice_st))
+    {
+        tp_ice->use_rtcp_mux = pj_sockaddr_cmp(&att_param->rem_addr,
+                                               &att_param->rem_rtcp) == 0;
+    }
 
     pj_memcpy(&tp_ice->remote_rtp, &att_param->rem_addr, att_param->addr_len);
     pj_memcpy(&tp_ice->remote_rtcp, &att_param->rem_rtcp, att_param->addr_len);
