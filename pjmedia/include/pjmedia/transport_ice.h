@@ -317,6 +317,18 @@ PJ_DECL(pj_status_t) pjmedia_ice_remove_ice_cb(pjmedia_transport *tp,
 
 
 /**
+ * Check for ICE credentials at media or session level.
+ *
+ * @param sdp           The SDP.
+ * @param med_idx       The media index to be checked.
+ *
+ * @return              PJ_TRUE for non-rejected media with both credentials
+ *                      and no ice-mismatch indication.
+ */
+PJ_DECL(pj_bool_t) pjmedia_ice_sdp_has_ice(const pjmedia_sdp_session *sdp,
+                                           unsigned med_idx);
+
+/**
  * Check if trickle support is signalled in the specified SDP. This function
  * will check trickle indication in the media level first, if not found, it
  * will check in the session level.

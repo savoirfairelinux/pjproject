@@ -5774,8 +5774,10 @@ static pj_status_t process_pending_reinvite(pjsua_call *call)
                 conn = m->conn;
                 if (!conn)
                     conn = cur_sdp->conn;
-                if (conn && (pj_strcmp2(&conn->addr, "0.0.0.0")==0 ||
-                             pj_strcmp2(&conn->addr, "0")==0))
+                        if (conn && (pj_strcmp2(&conn->addr, "0.0.0.0")==0 ||
+                                     pj_strcmp2(&conn->addr, "0")==0) &&
+                            !(m->desc.port == 9 &&
+                              pjmedia_ice_sdp_has_ice(cur_sdp, i)))
                 {
                     if (!new_m->conn) {
                         new_m->conn = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_conn);
@@ -7043,7 +7045,10 @@ static void pjsua_call_on_rx_offer(pjsip_inv_session *inv,
 
         /* Disabled media may have no connection info */
         if (conn && (pj_strcmp2(&conn->addr, "0.0.0.0")==0 ||
-                     pj_strcmp2(&conn->addr, "0")==0))
+                     pj_strcmp2(&conn->addr, "0")==0) &&
+            !(offer->media[i]->desc.port == 9 &&
+              pjmedia_ice_sdp_has_ice(offer, i) &&
+              pjmedia_ice_sdp_has_ice(answer, i)))
         {
             pjmedia_sdp_conn *a_conn = answer->media[i]->conn;
 

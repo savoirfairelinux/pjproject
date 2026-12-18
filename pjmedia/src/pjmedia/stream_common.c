@@ -16,6 +16,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA 
  */
 #include <pjmedia/stream_common.h>
+#include <pjmedia/transport_ice.h>
 #include <pjmedia/errno.h>
 #include <pj/log.h>
 #include <pj/rand.h>
@@ -54,6 +55,7 @@ PJ_DEF(pj_status_t) pjmedia_stream_info_common_from_sdp(
     const pjmedia_sdp_conn *local_conn;
     const pjmedia_sdp_conn *rem_conn;
     int rem_af, local_af;
+    pj_bool_t ice_placeholder;
     unsigned i;
     pj_status_t status;
 
@@ -161,10 +163,19 @@ PJ_DEF(pj_status_t) pjmedia_stream_info_common_from_sdp(
         return PJMEDIA_EINVALIDIP;
     }
 
+    /* RFC 8839 section 4.3.2: an unspecified address on port 9 can be an
+     * ICE placeholder rather than legacy hold, even without candidates. */
+    ice_placeholder = ((local_m->desc.port == 9 &&
+                        !pj_sockaddr_has_addr(&si->local_addr)) ||
+                       (rem_m->desc.port == 9 &&
+                        !pj_sockaddr_has_addr(&si->rem_addr))) &&
+                      pjmedia_ice_sdp_has_ice(local, stream_idx) &&
+                      pjmedia_ice_sdp_has_ice(remote, stream_idx);
+
     /* Local and remote address family must match, except when ICE is used
      * by both sides (see also ticket #1952).
      */
-    if (local_af != rem_af) {
+    if (local_af != rem_af && !ice_placeholder) {
         const pj_str_t STR_ICE_CAND = { "candidate", 9 };
         if (pjmedia_sdp_media_find_attr(rem_m, &STR_ICE_CAND, NULL)==NULL ||
             pjmedia_sdp_media_find_attr(local_m, &STR_ICE_CAND, NULL)==NULL)
@@ -174,10 +185,13 @@ PJ_DEF(pj_status_t) pjmedia_stream_info_common_from_sdp(
     }
 
     /* Media direction: */
-    if (local_m->desc.port == 0 ||
-        pj_sockaddr_has_addr(&si->local_addr)==PJ_FALSE ||
-        pj_sockaddr_has_addr(&si->rem_addr)==PJ_FALSE ||
-        pjmedia_sdp_media_find_attr(local_m, &STR_INACTIVE, NULL)!=NULL)
+    if (local_m->desc.port == 0 || rem_m->desc.port == 0 ||
+        (!pj_sockaddr_has_addr(&si->local_addr) &&
+         !(ice_placeholder && local_m->desc.port == 9)) ||
+        (!pj_sockaddr_has_addr(&si->rem_addr) &&
+         !(ice_placeholder && rem_m->desc.port == 9)) ||
+        pjmedia_sdp_media_find_attr(local_m, &STR_INACTIVE, NULL) ||
+        pjmedia_sdp_media_find_attr(rem_m, &STR_INACTIVE, NULL))
     {
         /* Inactive stream. */
 

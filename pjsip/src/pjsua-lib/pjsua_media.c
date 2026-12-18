@@ -1699,7 +1699,8 @@ static void sort_media(const pjmedia_sdp_session *sdp,
 
         /* Is media inactive? Disabled media may have no connection info */
         if (pjmedia_sdp_media_find_attr2(m, "inactive", NULL) ||
-            (c && pj_strcmp2(&c->addr, "0.0.0.0") == 0))
+            (c && pj_strcmp2(&c->addr, "0.0.0.0") == 0 &&
+             !(m->desc.port == 9 && pjmedia_ice_sdp_has_ice(sdp, i))))
         {
             //score[i] -= 10;
             score[i] -= 1;

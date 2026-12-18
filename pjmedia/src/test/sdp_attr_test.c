@@ -270,6 +270,57 @@ static int ice_candidate_test(pj_pool_t *pool)
 
 
 #if PJ_HAS_TCP
+#if PJMEDIA_HAS_G711_CODEC
+static int ice_audio_test(pj_pool_t *pool, pjmedia_endpt *endpt,
+                          pjmedia_transport *tp[], pjmedia_sdp_session *wire[],
+                          pj_bool_t mixed)
+{
+    pjmedia_stream *streams[2] = {NULL, NULL};
+    pjmedia_stream_info si;
+    unsigned i;
+    int rc = 0;
+
+    PJ_TEST_SUCCESS(pjmedia_codec_g711_init(endpt), NULL, return -450);
+    for (i=0; i<2; ++i) {
+        PJ_TEST_SUCCESS(pjmedia_stream_info_from_sdp(&si, pool, endpt,
+                        wire[i], wire[1-i], 0), NULL, {rc = -451; goto done;});
+        PJ_TEST_EQ(si.dir, PJMEDIA_DIR_ENCODING_DECODING, NULL,
+                   {rc = -452; goto done;});
+        PJ_TEST_SUCCESS(pjmedia_stream_create(endpt, pool, &si, tp[i], NULL,
+                        &streams[i]), NULL, {rc = -453; goto done;});
+        PJ_TEST_SUCCESS(pjmedia_stream_start(streams[i]), NULL,
+                        {rc = -454; goto done;});
+    }
+    if (mixed) {
+        pjmedia_sdp_session *sdp = pjmedia_sdp_session_clone(pool, wire[1]);
+        pjmedia_sdp_media *m = sdp->media[0];
+        pjmedia_sdp_attr *a = pjmedia_sdp_attr_create(pool, "inactive", NULL);
+
+        PJ_TEST_SUCCESS(pjmedia_sdp_media_add_attr(m, a), NULL,
+                        {rc = -455; goto done;});
+        PJ_TEST_SUCCESS(pjmedia_stream_info_from_sdp(&si, pool, endpt, sdp,
+                        wire[0], 0), NULL, {rc = -456; goto done;});
+        PJ_TEST_EQ(si.dir, PJMEDIA_DIR_NONE, NULL, {rc = -457; goto done;});
+        pjmedia_sdp_media_remove_all_attr(m, "inactive");
+        m->desc.port = 4000;
+        PJ_TEST_SUCCESS(pjmedia_stream_info_from_sdp(&si, pool, endpt, wire[0],
+                        sdp, 0), NULL, {rc = -458; goto done;});
+        PJ_TEST_EQ(si.dir, PJMEDIA_DIR_NONE, NULL, {rc = -459; goto done;});
+        m->desc.port = 9;
+        pjmedia_sdp_media_remove_all_attr(m, "ice-pwd");
+        PJ_TEST_SUCCESS(pjmedia_stream_info_from_sdp(&si, pool, endpt, wire[0],
+                        sdp, 0), NULL, {rc = -460; goto done;});
+        PJ_TEST_EQ(si.dir, PJMEDIA_DIR_NONE, NULL, {rc = -461; goto done;});
+    }
+done:
+    for (i=0; i<2; ++i) {
+        if (streams[i])
+            pjmedia_stream_destroy(streams[i]);
+    }
+    return rc;
+}
+#endif
+
 static const pj_uint8_t rtp_packet[12] = {0x80, 0, 0, 1};
 static const pj_uint8_t rtcp_packet[8] = {0x80, 201, 0, 1};
 
@@ -444,6 +495,13 @@ static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
     }
     PJ_TEST_EQ(received[0] & received[1], expected, NULL,
                {rc = -445; goto done;});
+#if PJMEDIA_HAS_G711_CODEC
+    for (i=0; i<2; ++i)
+        pjmedia_transport_detach(tp[i], &received[i]);
+    rc = ice_audio_test(pool, endpt, tp, wire, mixed);
+    if (rc != 0)
+        goto done;
+#endif
     for (i=0; i<2; ++i) {
         PJ_TEST_SUCCESS(pjmedia_transport_encode_sdp(tp[i], pool, updated[i],
                         i ? updated[0] : NULL, 0), NULL, {rc = -433; goto done;});

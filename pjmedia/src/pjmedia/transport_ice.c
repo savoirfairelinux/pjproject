@@ -426,6 +426,20 @@ PJ_DEF(pj_status_t) pjmedia_ice_remove_ice_cb( pjmedia_transport *tp,
 }
 
 
+PJ_DEF(pj_bool_t) pjmedia_ice_sdp_has_ice(const pjmedia_sdp_session *sdp,
+                                          unsigned med_idx)
+{
+    const pjmedia_sdp_media *m;
+    const pjmedia_sdp_attr *ufrag, *pwd;
+
+    PJ_ASSERT_RETURN(sdp && med_idx < sdp->media_count, PJ_FALSE);
+    m = sdp->media[med_idx];
+    get_ice_attr(sdp, m, &ufrag, &pwd);
+    return m->desc.port && ufrag && ufrag->value.slen && pwd &&
+           pwd->value.slen &&
+           !pjmedia_sdp_media_find_attr(m, &STR_ICE_MISMATCH, NULL);
+}
+
 /* Check if trickle support is signalled in the specified SDP. */
 PJ_DEF(pj_bool_t) pjmedia_ice_sdp_has_trickle( const pjmedia_sdp_session *sdp,
                                                unsigned med_idx)
