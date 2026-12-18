@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "3a6e03db_f0671629",
+        "filename": "pjnath/include/pjnath/ice_strans.h",
+        "patchSetId": 1
+      },
+      "lineNbr": 428,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:30:39Z",
+      "side": 1,
+      "message": "[error] Line 428: 🔴 Removing the `protocol` members changes both public structure layouts on 32-bit targets, but the shared-library ABI remains `21801`. An existing binary can therefore load the new library with incompatible offsets, while a newly built caller loading the old library can have `pj_ice_strans_cfg_default()` overwrite its smaller buffer. Preserve the old layout with reserved fields or bump the ABI/SONAME and require consumers to rebuild.",
+      "revId": "f1f12eeef86cb6edb413e79e0d4862fa05625b9e",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
