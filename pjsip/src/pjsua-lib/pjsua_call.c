@@ -6036,10 +6036,17 @@ static void trickle_ice_send_sip_info(pj_timer_heap_t *th,
 
         status = pjmedia_ice_trickle_send_local_cand(tp, tmp_pool, sdp,
                                                      &end_of_cand);
-        if (status != PJ_SUCCESS || !end_of_cand)
+        if (status == PJ_EINVALIDOP) {
+            /* This media no longer has an ICE session. */
+            status = PJ_SUCCESS;
+            continue;
+        }
+        if (status != PJ_SUCCESS)
+            goto on_return;
+        if (!end_of_cand)
             all_end_of_cand = PJ_FALSE;
 
-        need_send |= (status==PJ_SUCCESS);
+        need_send = PJ_TRUE;
     }
 
     if (!need_send)
@@ -6058,6 +6065,7 @@ static void trickle_ice_send_sip_info(pj_timer_heap_t *th,
     msg_data.msg_body.slen = pjmedia_sdp_print(sdp, msg_data.msg_body.ptr,
                                                PJSIP_MAX_PKT_LEN);
     if (msg_data.msg_body.slen == -1) {
+        status = PJ_ETOOSMALL;
         PJ_LOG(3,(THIS_FILE,
                   "Warning! Call %d: ICE trickle failed to print SDP for "
                   "SIP INFO due to insufficient buffer", call->index));

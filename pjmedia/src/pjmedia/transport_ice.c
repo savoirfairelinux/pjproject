@@ -598,6 +598,21 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_decode_sdp(
 }
 
 
+static pj_status_t add_ice_credentials(pj_pool_t *pool, pjmedia_sdp_media *m,
+                                       const pj_str_t *ufrag,
+                                       const pj_str_t *pwd)
+{
+    pjmedia_sdp_attr *a;
+    pj_status_t status;
+
+    a = pjmedia_sdp_attr_create(pool, STR_ICE_UFRAG.ptr, ufrag);
+    status = pjmedia_sdp_media_add_attr(m, a);
+    if (status != PJ_SUCCESS)
+        return status;
+    a = pjmedia_sdp_attr_create(pool, STR_ICE_PWD.ptr, pwd);
+    return pjmedia_sdp_media_add_attr(m, a);
+}
+
 /* Generate SDP attributes for trickle ICE in the specified SDP. */
 PJ_DEF(pj_status_t) pjmedia_ice_trickle_encode_sdp(
                                             pj_pool_t *sdp_pool,
@@ -611,9 +626,12 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_encode_sdp(
 {
     pjmedia_sdp_media *m = NULL;
     pjmedia_sdp_attr *a;
-    unsigned i;
+    unsigned i, session_attrs, media_attrs = 0;
+    pj_bool_t new_media;
+    pj_status_t status;
 
-    PJ_ASSERT_RETURN(sdp_pool && sdp, PJ_EINVAL);
+    PJ_ASSERT_RETURN(sdp_pool && sdp && mid && (!cand_cnt || cand), PJ_EINVAL);
+    session_attrs = sdp->attr_count;
 
     /* Find media by checking "a=mid"*/
     for (i = 0; i < sdp->media_count; ++i) {
@@ -624,7 +642,8 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_encode_sdp(
     }
 
     /* Media not exist, try to add it */
-    if (i == sdp->media_count) {
+    new_media = (i == sdp->media_count);
+    if (new_media) {
         if (sdp->media_count >= PJMEDIA_MAX_SDP_MEDIA) {
             PJ_LOG(3,(THIS_FILE,"Trickle ICE failed to encode candidates, "
                                 "the specified SDP has too many media"));
@@ -637,11 +656,13 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_encode_sdp(
         m->desc.fmt_count = 1;
         m->desc.fmt[0] = pj_str("0");
         m->desc.transport = pj_str("RTP/AVP");
-        sdp->media[sdp->media_count++] = m;
-
         /* Add media ID attribute "a=mid" */
         a = pjmedia_sdp_attr_create(sdp_pool, "mid", mid);
-        pjmedia_sdp_attr_add(&m->attr_count, m->attr, a);
+        status = pjmedia_sdp_media_add_attr(m, a);
+        if (status != PJ_SUCCESS)
+            return status;
+    } else {
+        media_attrs = m->attr_count;
     }
 
     /* Add "a=ice-options:trickle" in session level */
@@ -650,47 +671,37 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_encode_sdp(
     if (!a || !pj_strstr(&a->value, &STR_TRICKLE)) {
         a = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_OPTIONS.ptr,
                                     &STR_TRICKLE);
-        pjmedia_sdp_attr_add(&sdp->attr_count, sdp->attr, a);
+        status = pjmedia_sdp_session_add_attr(sdp, a);
+        if (status != PJ_SUCCESS)
+            return status;
     }
-
-    /* Add "a=ice-options:trickle" in media level */
-    /*
-    a = pjmedia_sdp_attr_find(m->attr_count, m->attr, &STR_ICE_OPTIONS,
-                              NULL);
-    if (!a || !pj_strstr(&a->value, &STR_TRICKLE)) {
-        a = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_OPTIONS.ptr,
-                                    &STR_TRICKLE);
-        pjmedia_sdp_attr_add(&m->attr_count, m->attr, a);
-    }
-    */
 
     /* Add ice-ufrag & ice-pwd attributes */
     if (ufrag && passwd &&
         !pjmedia_sdp_attr_find(m->attr_count, m->attr, &STR_ICE_UFRAG, NULL))
     {
-        a = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_UFRAG.ptr, ufrag);
-        pjmedia_sdp_attr_add(&m->attr_count, m->attr, a);
-
-        a = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_PWD.ptr, passwd);
-        pjmedia_sdp_attr_add(&m->attr_count, m->attr, a);
+        status = add_ice_credentials(sdp_pool, m, ufrag, passwd);
+        if (status != PJ_SUCCESS)
+            goto rollback;
     }
 
     /* Add candidates */
     for (i=0; i<cand_cnt; ++i) {
         char attr_buf[CAND_ATTR_LEN];
         pj_str_t value;
-        pj_status_t status;
 
         value.slen = pjmedia_ice_print_cand(attr_buf, sizeof(attr_buf),
                                              &cand[i]);
-        if (value.slen < 0)
-            return PJNATH_EICEINCANDSDP;
+        if (value.slen < 0) {
+            status = PJNATH_EICEINCANDSDP;
+            goto rollback;
+        }
 
         value.ptr = attr_buf;
         a = pjmedia_sdp_attr_create(sdp_pool, STR_CANDIDATE.ptr, &value);
         status = pjmedia_sdp_media_add_attr(m, a);
         if (status != PJ_SUCCESS)
-            return status;
+            goto rollback;
     }
 
     /* Add "a=end-of-candidates" */
@@ -699,11 +710,20 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_encode_sdp(
                                   NULL);
         if (!a) {
             a = pjmedia_sdp_attr_create(sdp_pool, STR_END_OF_CAND.ptr, NULL);
-            pjmedia_sdp_attr_add(&m->attr_count, m->attr, a);
+            status = pjmedia_sdp_media_add_attr(m, a);
+            if (status != PJ_SUCCESS)
+                goto rollback;
         }
     }
 
+    if (new_media)
+        sdp->media[sdp->media_count++] = m;
     return PJ_SUCCESS;
+
+rollback:
+    m->attr_count = media_attrs;
+    sdp->attr_count = session_attrs;
+    return status;
 }
 
 
@@ -742,10 +762,13 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_send_local_cand(
     pj_str_t ufrag, pwd;
     pj_ice_sess_cand *cand;
     unsigned cand_cnt, i, comp_cnt;
+    unsigned counts[PJ_ICE_MAX_COMP];
     pj_bool_t end_of_cand;
     pj_status_t status;
 
     PJ_ASSERT_RETURN(tp && sdp_pool && sdp, PJ_EINVAL);
+    if (p_end_of_cand)
+        *p_end_of_cand = PJ_FALSE;
 
     /* Make sure ICE transport has session already */
     if (!tp_ice->ice_st || !pj_ice_strans_has_sess(tp_ice->ice_st))
@@ -754,7 +777,10 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_send_local_cand(
     end_of_cand = tp_ice->end_of_cand;
 
     /* Get ufrag and pwd from current session */
-    pj_ice_strans_get_ufrag_pwd(tp_ice->ice_st, &ufrag, &pwd, NULL, NULL);
+    status = pj_ice_strans_get_ufrag_pwd(tp_ice->ice_st, &ufrag, &pwd,
+                                         NULL, NULL);
+    if (status != PJ_SUCCESS)
+        return status;
 
     cand_cnt = 0;
     cand = pj_pool_calloc(sdp_pool, PJ_ICE_MAX_CAND, sizeof(*cand));
@@ -769,11 +795,10 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_send_local_cand(
             PJ_PERROR(3,(tp_ice->base.name, status,
                          "Failed enumerating local candidates for comp-id=%d",
                          i+1));
-            continue;
+            return status;
         }
         cand_cnt += cnt;
-
-        tp_ice->last_send_cand_cnt[i] = cnt;
+        counts[i] = cnt;
     }
 
     /* Update the SDP with all local candidates (not just the new ones).
@@ -789,8 +814,10 @@ PJ_DEF(pj_status_t) pjmedia_ice_trickle_send_local_cand(
     if (status != PJ_SUCCESS) {
         PJ_PERROR(3,(tp_ice->base.name, status,
                      "Failed encoding local candidates to SDP"));
+        return status;
     }
 
+    pj_memcpy(tp_ice->last_send_cand_cnt, counts, comp_cnt * sizeof(counts[0]));
     if (p_end_of_cand)
         *p_end_of_cand = end_of_cand;
 
@@ -930,9 +957,9 @@ static void get_ice_attr(const pjmedia_sdp_session *rem_sdp,
 
 
 /* Encode and add "a=ice-mismatch" attribute in the SDP */
-static void encode_ice_mismatch(pj_pool_t *sdp_pool,
-                                pjmedia_sdp_session *sdp_local,
-                                unsigned media_index)
+static pj_status_t encode_ice_mismatch(pj_pool_t *sdp_pool,
+                                       pjmedia_sdp_session *sdp_local,
+                                       unsigned media_index)
 {
     pjmedia_sdp_attr *attr;
     pjmedia_sdp_media *m = sdp_local->media[media_index];
@@ -940,7 +967,7 @@ static void encode_ice_mismatch(pj_pool_t *sdp_pool,
     attr = PJ_POOL_ALLOC_T(sdp_pool, pjmedia_sdp_attr);
     attr->name = STR_ICE_MISMATCH;
     attr->value.slen = 0;
-    pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
+    return pjmedia_sdp_media_add_attr(m, attr);
 }
 
 
@@ -967,8 +994,10 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
     PJ_ASSERT_RETURN(pj_ice_strans_has_sess(tp_ice->ice_st), PJ_EBUG);
 
     /* Get ufrag and pwd from current session */
-    pj_ice_strans_get_ufrag_pwd(tp_ice->ice_st, &local_ufrag, &local_pwd,
-                                NULL, NULL);
+    status = pj_ice_strans_get_ufrag_pwd(tp_ice->ice_st, &local_ufrag,
+                                         &local_pwd, NULL, NULL);
+    if (status != PJ_SUCCESS)
+        return status;
 
     /* The listing of candidates depends on whether ICE has completed
      * or not. When ICE has completed:
@@ -994,15 +1023,9 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
         pj_str_t rem_cand;
         unsigned comp;
 
-        /* Encode ice-ufrag attribute */
-        attr = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_UFRAG.ptr,
-                                       &local_ufrag);
-        pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
-
-        /* Encode ice-pwd attribute */
-        attr = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_PWD.ptr, 
-                                       &local_pwd);
-        pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
+        status = add_ice_credentials(sdp_pool, m, &local_ufrag, &local_pwd);
+        if (status != PJ_SUCCESS)
+            return status;
 
         /* Prepare buffer */
         attr_buf = (char*) pj_pool_alloc(sdp_pool, ATTR_BUF_LEN);
@@ -1046,8 +1069,11 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
                 pj_sockaddr_set_port(&rtcp, 9);
             pjmedia_sdp_attr_remove(&m->attr_count, m->attr, a_rtcp);
             a_rtcp = pjmedia_sdp_attr_create_rtcp(sdp_pool, &rtcp);
-            if (a_rtcp)
-                pjmedia_sdp_attr_add(&m->attr_count, m->attr, a_rtcp);
+            if (!a_rtcp)
+                return PJMEDIA_SDP_EINRTCP;
+            status = pjmedia_sdp_media_add_attr(m, a_rtcp);
+            if (status != PJ_SUCCESS)
+                return status;
         }
 
         /* Encode only candidates matching the default destination 
@@ -1114,7 +1140,9 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
         {
             attr = pjmedia_sdp_attr_create(sdp_pool, STR_REM_CAND.ptr, 
                                            &rem_cand);
-            pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
+            status = pjmedia_sdp_media_add_attr(m, attr);
+            if (status != PJ_SUCCESS)
+                return status;
         }
 
     } else if (pj_ice_strans_has_sess(tp_ice->ice_st) &&
@@ -1128,30 +1156,17 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
         /* If ICE is not restarted, encode current ICE ufrag/pwd.
          * Otherwise generate new one.
          */
-        if (!restart_session) {
-            attr = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_UFRAG.ptr,
-                                           &local_ufrag);
-            pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
-
-            attr = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_PWD.ptr, 
-                                           &local_pwd);
-            pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
-
-        } else {
-            pj_str_t str;
-
-            str.slen = PJ_ICE_UFRAG_LEN;
-            str.ptr = (char*) pj_pool_alloc(sdp_pool, str.slen);
-            pj_create_random_string(str.ptr, str.slen);
-            attr = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_UFRAG.ptr, &str);
-            pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
-
-            str.slen = PJ_ICE_PWD_LEN;
-            str.ptr = (char*) pj_pool_alloc(sdp_pool, str.slen);
-            pj_create_random_string(str.ptr, str.slen);
-            attr = pjmedia_sdp_attr_create(sdp_pool, STR_ICE_PWD.ptr, &str);
-            pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
+        if (restart_session) {
+            local_ufrag.slen = PJ_ICE_UFRAG_LEN;
+            local_ufrag.ptr = pj_pool_alloc(sdp_pool, local_ufrag.slen);
+            pj_create_random_string(local_ufrag.ptr, local_ufrag.slen);
+            local_pwd.slen = PJ_ICE_PWD_LEN;
+            local_pwd.ptr = pj_pool_alloc(sdp_pool, local_pwd.slen);
+            pj_create_random_string(local_pwd.ptr, local_pwd.slen);
         }
+        status = add_ice_credentials(sdp_pool, m, &local_ufrag, &local_pwd);
+        if (status != PJ_SUCCESS)
+            return status;
 
         /* Create buffer to encode candidates as SDP attribute */
         attr_buf = (char*) pj_pool_alloc(sdp_pool, ATTR_BUF_LEN);
@@ -1228,7 +1243,9 @@ static pj_status_t encode_session_in_sdp(struct transport_ice *tp_ice,
         attr = pjmedia_sdp_attr_find2(m->attr_count, m->attr, "mid", NULL);
         if (!attr) {
             attr = pjmedia_sdp_attr_create(sdp_pool, "mid", &tp_ice->sdp_mid);
-            pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
+            status = pjmedia_sdp_media_add_attr(m, attr);
+            if (status != PJ_SUCCESS)
+                return status;
         }
 
         end_of_cand = tp_ice->end_of_cand;
@@ -1724,9 +1741,12 @@ static pj_status_t encode_no_ice_in_sdp( struct transport_ice *tp_ice,
                 /* Add RTCP attribute if the remote doesn't offer or
                  * rejects it.
                  */
-                attr = pjmedia_sdp_attr_create_rtcp(pool, &cand.addr);  
-                if (attr)
-                    pjmedia_sdp_attr_add(&m->attr_count, m->attr, attr);
+                attr = pjmedia_sdp_attr_create_rtcp(pool, &cand.addr);
+                if (!attr)
+                    return PJMEDIA_SDP_EINRTCP;
+                status = pjmedia_sdp_media_add_attr(m, attr);
+                if (status != PJ_SUCCESS)
+                    return status;
             }
         }
 
@@ -1734,7 +1754,7 @@ static pj_status_t encode_no_ice_in_sdp( struct transport_ice *tp_ice,
         if (add_rtcp_mux) {
             attr = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
             attr->name = STR_RTCP_MUX;
-            m->attr[m->attr_count++] = attr;
+            return pjmedia_sdp_media_add_attr(m, attr);
         }
     }
     return PJ_SUCCESS;
@@ -1769,16 +1789,14 @@ static pj_status_t create_initial_answer(struct transport_ice *tp_ice,
     /* Does remote support ICE? */
     if (tp_ice->rem_offer_state.match_comp_cnt==0) {
         set_no_ice(tp_ice, "No ICE found in SDP offer", PJ_SUCCESS);
-        encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
-                             media_index);
-        return PJ_SUCCESS;
+        return encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
+                                    media_index);
     }
 
     /* ICE ice_mismatch? */
     if (tp_ice->rem_offer_state.ice_mismatch) {
         set_no_ice(tp_ice, "ICE ice_mismatch in remote offer", PJ_SUCCESS);
-        encode_ice_mismatch(sdp_pool, loc_sdp, media_index);
-        return PJ_SUCCESS;
+        return encode_ice_mismatch(sdp_pool, loc_sdp, media_index);
     }
 
     /* Encode ICE in SDP */
@@ -1807,8 +1825,8 @@ static pj_status_t create_subsequent_offer(struct transport_ice *tp_ice,
 
     if (pj_ice_strans_has_sess(tp_ice->ice_st) == PJ_FALSE) {
         /* We don't have ICE */
-        encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, NULL, media_index);
-        return PJ_SUCCESS;
+        return encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, NULL,
+                                    media_index);
     }
 
     comp_cnt = pj_ice_strans_get_running_comp_cnt(tp_ice->ice_st);
@@ -1843,14 +1861,12 @@ static pj_status_t create_subsequent_answer(struct transport_ice *tp_ice,
 
         if (tp_ice->rem_offer_state.match_comp_cnt == 0) {
             /* Remote no longer offers ICE */
-            encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
-                                 media_index);
-            return PJ_SUCCESS;
+            return encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
+                                        media_index);
         }
 
         if (tp_ice->rem_offer_state.ice_mismatch) {
-            encode_ice_mismatch(sdp_pool, loc_sdp, media_index);
-            return PJ_SUCCESS;
+            return encode_ice_mismatch(sdp_pool, loc_sdp, media_index);
         }
 
         status = encode_session_in_sdp(tp_ice, sdp_pool, loc_sdp, media_index,
@@ -1871,14 +1887,12 @@ static pj_status_t create_subsequent_answer(struct transport_ice *tp_ice,
 
         if (tp_ice->rem_offer_state.match_comp_cnt == 0) {
             /* Remote does not support ICE */
-            encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
-                                 media_index);
-            return PJ_SUCCESS;
+            return encode_no_ice_in_sdp(tp_ice, sdp_pool, loc_sdp, rem_sdp,
+                                        media_index);
         }
 
         if (tp_ice->rem_offer_state.ice_mismatch) {
-            encode_ice_mismatch(sdp_pool, loc_sdp, media_index);
-            return PJ_SUCCESS;
+            return encode_ice_mismatch(sdp_pool, loc_sdp, media_index);
         }
 
         /* Looks like now remote is offering ICE, so we need to create

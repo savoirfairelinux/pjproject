@@ -414,6 +414,10 @@ PJ_DECL(pj_status_t) pjmedia_ice_trickle_decode_sdp(
  * - ICE candidates, "a=candidate".
  * - End of candidate indication, "a=end-of-candidates".
  *
+ * If any attribute cannot be added, the SDP is left unchanged and the
+ * error is returned. In particular PJ_ETOOMANY indicates insufficient
+ * media or attribute capacity.
+ *
  * @param sdp_pool      The memory pool for generating SDP attributes.
  * @param sdp           The SDP to be updated.
  * @param mid           The media ID.
@@ -448,7 +452,8 @@ PJ_DECL(pj_bool_t) pjmedia_ice_trickle_has_new_cand(pjmedia_transport *tp);
 
 
 /**
- * Convey all local candidates via the specified SDP.
+ * Convey all local candidates via the specified SDP. Failed encoding
+ * does not mark the candidates as conveyed.
  *
  * @param tp            The ICE media transport.
  * @param sdp_pool      The memory pool for generating SDP attributes.

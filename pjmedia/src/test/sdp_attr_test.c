@@ -260,6 +260,25 @@ static int ice_candidate_test(pj_pool_t *pool)
                return -405);
     PJ_TEST_EQ(decoded[1].transport, PJ_CAND_UDP, NULL, return -406);
 
+    {
+        unsigned n = PJMEDIA_MAX_SDP_ATTR - 3;
+        pj_ice_sess_cand *many = pj_pool_calloc(pool, n, sizeof(*many));
+        pj_str_t user = pj_str("user"), pwd = pj_str("secret");
+
+        for (i=0; i<n; ++i)
+            many[i] = c[1];
+        sdp = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_session);
+        PJ_TEST_EQ(pjmedia_ice_trickle_encode_sdp(pool, sdp, &mid, &user,
+                   &pwd, n, many, PJ_TRUE), PJ_ETOOMANY, NULL, return -470);
+        PJ_TEST_EQ(sdp->media_count, 0, NULL, return -471);
+        PJ_TEST_SUCCESS(pjmedia_ice_trickle_encode_sdp(pool, sdp, &mid, &user,
+                        &pwd, n-1, many, PJ_TRUE), NULL, return -472);
+        PJ_TEST_EQ(sdp->media[0]->attr_count, PJMEDIA_MAX_SDP_ATTR, NULL,
+                   return -473);
+        PJ_TEST_NOT_NULL(pjmedia_sdp_media_find_attr2(sdp->media[0],
+                         "end-of-candidates", NULL), NULL, return -474);
+    }
+
     for (i=0; i<PJ_ARRAY_SIZE(invalid); ++i) {
         pj_cstr(&input, invalid[i]);
         PJ_TEST_EQ(pjmedia_ice_parse_cand(NULL, &input, c),
@@ -387,6 +406,24 @@ static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
                         &tp[i]), NULL, {rc = -413; goto done;});
         PJ_TEST_SUCCESS(pjmedia_transport_media_create(tp[i], pool, 0,
                         offer, 0), NULL, {rc = -414; goto done;});
+        if (!i && components == 2) {
+            pj_bool_t end = PJ_TRUE;
+            unsigned j;
+
+            sdp = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_session);
+            a = pjmedia_sdp_attr_create(pool, "x-test", NULL);
+            for (j=0; j<PJMEDIA_MAX_SDP_ATTR; ++j)
+                sdp->attr[sdp->attr_count++] = a;
+            PJ_TEST_EQ(pjmedia_ice_trickle_send_local_cand(tp[i], pool, sdp,
+                       &end), PJ_ETOOMANY, NULL, {rc = -475; goto done;});
+            PJ_TEST_TRUE(!end && pjmedia_ice_trickle_has_new_cand(tp[i]),
+                         NULL, {rc = -476; goto done;});
+            sdp->attr_count = 0;
+            PJ_TEST_SUCCESS(pjmedia_ice_trickle_send_local_cand(tp[i], pool,
+                            sdp, &end), NULL, {rc = -477; goto done;});
+            PJ_TEST_TRUE(!pjmedia_ice_trickle_has_new_cand(tp[i]), NULL,
+                         {rc = -478; goto done;});
+        }
         pjmedia_transport_info_init(&info);
         PJ_TEST_SUCCESS(pjmedia_transport_get_info(tp[i], &info), NULL,
                         {rc = -415; goto done;});
