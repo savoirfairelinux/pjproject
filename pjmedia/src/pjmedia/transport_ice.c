@@ -2722,6 +2722,16 @@ static pj_status_t transport_attach2  (pjmedia_transport *tp,
 
     pj_memcpy(&tp_ice->remote_rtp, &att_param->rem_addr, att_param->addr_len);
     pj_memcpy(&tp_ice->remote_rtcp, &att_param->rem_rtcp, att_param->addr_len);
+    /* Streams omit an unspecified RTCP address. Keep a typed placeholder
+     * until the ICE pair supplies the destination for component two. */
+    if (!tp_ice->remote_rtcp.addr.sa_family &&
+        tp_ice->remote_rtp.addr.sa_family &&
+        !pj_sockaddr_has_addr(&tp_ice->remote_rtp) &&
+        pj_sockaddr_get_port(&tp_ice->remote_rtp) == 9 &&
+        pj_ice_strans_has_sess(tp_ice->ice_st))
+    {
+        tp_ice->remote_rtcp = tp_ice->remote_rtp;
+    }
     tp_ice->addr_len = att_param->addr_len;
 
     /* Init source RTP & RTCP addresses and counter */
