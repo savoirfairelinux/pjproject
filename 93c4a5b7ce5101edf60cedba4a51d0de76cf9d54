@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "faa08aac_b9df1f26",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 4734,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:57:15Z",
+      "side": 1,
+      "message": "[warning] Line 4734: 🟡 This only recognizes stream IDs that survive in `valid_list`, but that list is deduplicated by `(lcand, rcand)` in `ice_sess_on_rx_stun_response()` and overwrites the entry\u0027s `tcp_id` when another TCP connection validates the same pair. Consequently, an earlier validated connection is no longer accepted once the pair is validated over another stream. Track validated TCP stream IDs independently (or include the stream ID in the relevant deduplication) so all validated streams remain eligible before completion; the test currently fabricates a duplicate list entry rather than exercising this production case.",
+      "revId": "93c4a5b7ce5101edf60cedba4a51d0de76cf9d54",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "72b18e9b_3f8a1125",
+        "filename": "pjnath/src/pjnath/stun_sock.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1708,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:57:15Z",
+      "side": 1,
+      "message": "[warning] Line 1708: 🟡 This closes an outgoing socket only for errors returned synchronously here. Queued frames are submitted later from `ice_tcp_sent()` (`submit_frame()` at line 233), where an immediate hard send error is converted into the completion result but never retires the outgoing socket. Handle hard errors on that deferred submission path too; otherwise queued control/media sends can fail while leaving the dead socket registered as connected.",
+      "revId": "93c4a5b7ce5101edf60cedba4a51d0de76cf9d54",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
