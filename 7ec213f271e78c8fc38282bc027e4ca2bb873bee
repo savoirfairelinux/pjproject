@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "e1edf18b_399546c0",
+        "filename": "pjsip-apps/src/samples/icedemo.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 777,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T17:09:56Z",
+      "side": 1,
+      "message": "[warning] Line 777: 🟡 This now accepts any media protocol token, not just the RTP profiles this sample supports. Parse the third m-line field and allow the intended UDP/TCP RTP profiles explicitly; otherwise incompatible SDP (for example, an unrelated application or secure-media profile) is silently treated as valid ICE audio.",
+      "revId": "7ec213f271e78c8fc38282bc027e4ca2bb873bee",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
