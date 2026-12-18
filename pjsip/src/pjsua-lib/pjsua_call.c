@@ -6041,6 +6041,8 @@ static void trickle_ice_send_sip_info(pj_timer_heap_t *th,
             status = PJ_SUCCESS;
             continue;
         }
+        if (status == PJ_ETOOMANY || status == PJ_ETOOSMALL)
+            goto capacity_error;
         if (status != PJ_SUCCESS)
             goto on_return;
         if (!end_of_cand)
@@ -6066,10 +6068,7 @@ static void trickle_ice_send_sip_info(pj_timer_heap_t *th,
                                                PJSIP_MAX_PKT_LEN);
     if (msg_data.msg_body.slen == -1) {
         status = PJ_ETOOSMALL;
-        PJ_LOG(3,(THIS_FILE,
-                  "Warning! Call %d: ICE trickle failed to print SDP for "
-                  "SIP INFO due to insufficient buffer", call->index));
-        goto on_return;
+        goto capacity_error;
     }
 
     status = pjsua_call_send_request(call->index, &SIP_INFO, &msg_data);
@@ -6097,6 +6096,13 @@ static void trickle_ice_send_sip_info(pj_timer_heap_t *th,
 
         pjmedia_ice_trickle_update(tp, NULL, NULL, 0, NULL, PJ_FALSE);
     }
+    goto on_return;
+
+capacity_error:
+    /* Each retry must repeat all candidates in the same fixed capacity. */
+    PJ_PERROR(2,(THIS_FILE, status, "Call %d: stopping ICE trickle, "
+                 "SDP fragment exceeds SIP INFO capacity", call->index));
+    call->trickle_ice.trickling = PJSUA_OP_STATE_DONE;
 
 on_return:
     if (tmp_pool)
