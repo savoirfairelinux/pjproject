@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "28aea74c_9f43cd9e",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 3956,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:46:41Z",
+      "side": 1,
+      "message": "[error] Line 3956: 🔴 The valid-list lookup above still matches only `lcand` and `rcand`, so this assignment can replace the stream ID of an existing valid/nominated pair when another direct TCP connection validates the same candidate pair. That silently redirects subsequent media to the later stream. Include `tcp_id` in valid-pair identity (and preserve separate entries when IDs differ) so nomination and sends remain bound to the validated connection.",
+      "revId": "8a67f2d7f93885e803b6a2e72834289655c2576c",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
