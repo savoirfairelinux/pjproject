@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "5930511e_46b91acd",
+        "filename": "pjmedia/src/pjmedia/transport_ice.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1376,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:32:49Z",
+      "side": 1,
+      "message": "[warning] Line 1376: 🟡 `rport` is silently ignored if `raddr` has not already appeared, and the parser still returns success; it also accepts either attribute without its required counterpart. A TCP candidate with these extensions can therefore enter ICE with an unset related port/address. Track both values while parsing, apply them regardless of extension order, and reject an incomplete pair.",
+      "revId": "fcad246e8a38d0e92e7f85a1f1e59f36e50cb2f7",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
