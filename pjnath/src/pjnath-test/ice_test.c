@@ -2855,7 +2855,7 @@ static pj_status_t tcp_open_failed(pj_ice_sess *ice, unsigned id)
     return PJ_EINVALIDOP;
 }
 
-static int aggressive_passive_tcp_run(pj_bool_t incoming)
+static int default_passive_tcp_run(pj_bool_t incoming)
 {
     app_sess_t app;
     struct wvp_test t;
@@ -2975,10 +2975,11 @@ static int passive_tcp_run(pj_bool_t early, pj_bool_t fail_trigger,
     a.ice->cb.wait_tcp_connection = &tcp_pending;
     pj_sockaddr_set_port(&a.ice->lcand[0].addr, 9);
     pj_ice_sess_options_default(&opt);
-    opt.aggressive = PJ_FALSE;
     opt.agent_passive_timeout = opt.wait_valid_pair_timeout = 200;
     if (pj_ice_sess_set_options(a.ice, &opt) ||
-        pj_ice_sess_set_options(b.ice, &opt))
+        pj_ice_sess_set_options(b.ice, &opt) ||
+        pj_ice_sess_get_options(a.ice, &opt) || opt.aggressive ||
+        pj_ice_sess_get_options(b.ice, &opt) || opt.aggressive)
     {
         rc = -12; goto done;
     }
@@ -3188,9 +3189,9 @@ int ice_passive_tcp_test(void)
     if (!rc)
         rc = trickle_passive_tcp_run();
     if (!rc)
-        rc = aggressive_passive_tcp_run(PJ_TRUE);
+        rc = default_passive_tcp_run(PJ_TRUE);
     if (!rc)
-        rc = aggressive_passive_tcp_run(PJ_FALSE);
+        rc = default_passive_tcp_run(PJ_FALSE);
     return rc;
 }
 
@@ -4887,6 +4888,7 @@ static int aggressive_nomination_run(pj_bool_t drop_first)
     struct wvp_test t;
     struct wvp_sess a, b;
     struct wvp_pkt *first;
+    struct wvp_pkt *reciprocal = NULL;
     pj_ice_sess_cand remote[2];
     const pj_ice_sess_check *selected;
     unsigned i;
@@ -4914,6 +4916,21 @@ static int aggressive_nomination_run(pj_bool_t drop_first)
     remote[1] = remote[0];
 #if USE_IPV6
     if (!drop_first) {
+#if PJ_HAS_TCP && PJ_ICE_MAX_STUN + PJ_ICE_MAX_TURN >= 3
+        pj_str_t fnd = pj_str((char*)"Htcp");
+        unsigned id;
+
+        /* The controlled peer also offers TCP, but the UDP-only
+         * controller can still nominate both UDP paths aggressively. */
+        if (pj_ice_sess_add_cand(b.ice, 1, WVP_TP_ID+2,
+                                 PJ_ICE_CAND_TYPE_HOST, 65533, &fnd,
+                                 &b.addr, &b.addr, &b.addr,
+                                 pj_sockaddr_get_len(&b.addr), &id,
+                                 PJ_CAND_TCP_PASSIVE))
+        {
+            rc = -60; goto done;
+        }
+#endif
         /* Equal priorities, with IPv4 listed first on the local side. */
         if (wvp_add_ipv6(&a) || wvp_add_ipv6(&b)) {
             rc = -58; goto done;
@@ -4946,6 +4963,15 @@ static int aggressive_nomination_run(pj_bool_t drop_first)
     first = t.txq.next;
     pj_list_erase(first);
     wvp_deliver_next(&t);
+#if USE_IPV6
+    if (!drop_first) {
+        if (pj_list_empty(&t.txq)) {
+            rc = -63; goto done;
+        }
+        reciprocal = t.txq.next;
+        pj_list_erase(reciprocal);
+    }
+#endif
     pj_list_init(&t.txq);
 
     /* Answer only from the second address until its check succeeds. */
@@ -4959,6 +4985,19 @@ static int aggressive_nomination_run(pj_bool_t drop_first)
         rc = -55; goto done;
     }
     if (!drop_first) {
+        if (reciprocal) {
+            if (b.ice->is_complete || !b.ice->comp[0].nominated_check) {
+                rc = -61; goto done;
+            }
+            pj_list_push_front(&t.txq, reciprocal);
+            wvp_deliver_next(&t);
+            selected = b.ice->comp[0].nominated_check;
+            if (!selected || pj_sockaddr_cmp(&selected->lcand->addr,
+                                             &remote[0].addr))
+            {
+                rc = -62; goto done;
+            }
+        }
         pj_list_push_front(&t.txq, first);
         wvp_deliver_next(&t);
     } else {

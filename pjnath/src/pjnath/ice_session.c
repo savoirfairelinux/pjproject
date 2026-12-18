@@ -1898,8 +1898,8 @@ static pj_bool_t pending_nomination(const pj_ice_sess *ice,
 {
     const pj_ice_sess_comp *comp = find_comp(ice, c->lcand->comp_id);
 
-    return ice->opt.aggressive && comp && comp->nominated_check &&
-           c->nominated &&
+    /* The peer may nominate aggressively regardless of our local policy. */
+    return comp && comp->nominated_check && c->nominated &&
            c->state == PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS && c->tdata &&
            c->lcand->transport == PJ_CAND_UDP &&
            ((const udp_request*)c->tdata->token)->reciprocated &&
@@ -1937,7 +1937,7 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
             break;
     }
     if (i == ice->comp_cnt) {
-        if (ice->opt.aggressive) {
+        if (ice->opt.aggressive || ice->role == PJ_ICE_SESS_ROLE_CONTROLLED) {
             for (i=0; i<ice->clist.count; ++i) {
                 if (pending_nomination(ice, &ice->clist.checks[i]))
                     return PJ_FALSE;
