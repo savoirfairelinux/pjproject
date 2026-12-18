@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "bc3fb708_054ae012",
+        "filename": "pjnath/src/pjnath/ice_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 510,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T17:12:52Z",
+      "side": 1,
+      "message": "[warning] Line 510: 🟡 The updated media test exercises adding TCP candidates after the options are set, but not this inverse ordering. Please add a regression case that adds a TCP candidate first, then enables aggressive nomination via `pj_ice_sess_set_options()`, and verifies it remains disabled; that directly covers the ordering guarantee in the change description.",
+      "revId": "147b6cdaa971bd151e16330205c9fcf1e6d7feb2",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
