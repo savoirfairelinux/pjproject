@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "b5159e61_0f998911",
+        "filename": "pjmedia/src/pjmedia/transport_ice.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2114,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T17:04:50Z",
+      "side": 1,
+      "message": "[warning] Line 2114: 🟡 When `m-\u003econn` is absent, this hardcodes an IPv4 connection address, even when the session-level connection and ICE transport are IPv6. The placeholder then overrides the session `c\u003d` line with `IN IP4 0.0.0.0`, yielding an invalid/mismatched SDP offer or answer. Preserve the existing session address family or derive it from `tp_ice-\u003eaf` before creating this connection.",
+      "revId": "b95a15dc63d77d62e9adc7af0361c3782a233503",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
