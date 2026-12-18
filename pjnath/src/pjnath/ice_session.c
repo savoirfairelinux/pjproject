@@ -489,7 +489,10 @@ PJ_DEF(pj_status_t) pj_ice_sess_get_options(pj_ice_sess *ice,
 PJ_DEF(pj_status_t) pj_ice_sess_set_options(pj_ice_sess *ice,
                                             const pj_ice_sess_options *opt)
 {
+    unsigned i;
+
     PJ_ASSERT_RETURN(ice && opt, PJ_EINVAL);
+    pj_grp_lock_acquire(ice->grp_lock);
     pj_memcpy(&ice->opt, opt, sizeof(*opt));
     ice->is_trickling = (ice->opt.trickle != PJ_ICE_SESS_TRICKLE_DISABLED);
     if (ice->is_trickling) {
@@ -504,8 +507,14 @@ PJ_DEF(pj_status_t) pj_ice_sess_set_options(pj_ice_sess *ice,
         }
     }
 
+    for (i=0; ice->opt.aggressive && i<ice->lcand_cnt; ++i) {
+        if (ice->lcand[i].transport != PJ_CAND_UDP)
+            ice->opt.aggressive = PJ_FALSE;
+    }
+
     LOG5((ice->obj_name, "ICE nomination type set to %s",
           (ice->opt.aggressive ? "aggressive" : "regular")));
+    pj_grp_lock_release(ice->grp_lock);
     return PJ_SUCCESS;
 }
 
@@ -921,6 +930,12 @@ PJ_DEF(pj_status_t) pj_ice_sess_add_cand(pj_ice_sess *ice,
         *p_cand_id = lcand->id;
 
     ++ice->lcand_cnt;
+    /* RFC 6544 section 8: nominating competing streams can cause each
+     * endpoint to close the connection selected by its peer. */
+    if (transport != PJ_CAND_UDP && ice->opt.aggressive) {
+        ice->opt.aggressive = PJ_FALSE;
+        LOG4((ice->obj_name, "Using regular nomination for ICE-TCP"));
+    }
 
 on_return:
     pj_grp_lock_release(ice->grp_lock);

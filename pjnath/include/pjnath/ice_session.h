@@ -752,8 +752,9 @@ typedef enum pj_ice_sess_trickle
 typedef struct pj_ice_sess_options
 {
     /**
-     * Specify whether to use aggressive nomination. This setting can only
-     * be enabled when trickle ICE is disabled.
+     * Specify whether to use aggressive nomination. This is automatically
+     * disabled for trickle ICE or when any local TCP candidate is added,
+     * including mixed UDP/TCP sessions (RFC 6544 section 8).
      *
      * Aggressive nomination can nominate multiple paths. ICE waits for
      * higher-priority reciprocal UDP checks already in flight, up to their

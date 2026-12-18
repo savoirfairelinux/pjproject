@@ -50,8 +50,9 @@ choose `PJ_CAND_TCP_ACTIVE` or `PJ_CAND_TCP_PASSIVE` in `tp_type`.
 For TURN, `conn_type` selects the server connection; independently set
 `alloc_param.peer_conn_type` to `PJ_TURN_TP_TCP` for a TCP relay.
 
-Use regular nomination (`opt.aggressive = PJ_FALSE`) for ICE-TCP as
-required by RFC 6544 section 8. Aggressive nomination can select different
+ICE automatically uses regular nomination when there are local TCP
+candidates, as required by RFC 6544 section 8. In UDP-only sessions,
+aggressive nomination can select different
 pairs if a preferred nomination arrives after the other peer has finished.
 TCP peer sends through the STUN socket API take the payload **without**
 an RFC 4571 prefix; the socket adds and removes framing. The `icedemo`

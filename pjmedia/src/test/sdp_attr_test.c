@@ -310,7 +310,6 @@ static int ice_tcp_sdp_test(pj_pool_t *pool, unsigned components,
                         pjmedia_endpt_get_ioqueue(endpt), timer);
     cfg->stun.conn_type = PJ_STUN_TP_TCP;
     cfg->stun.loop_addr = PJ_TRUE;
-    cfg->opt.aggressive = PJ_FALSE;
     PJ_TEST_SUCCESS(pj_sockaddr_init(pj_AF_INET(), &cfg->stun.cfg.bound_addr,
                                      &loop, 0), NULL, {rc = -412; goto done;});
 
