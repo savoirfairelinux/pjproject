@@ -1,0 +1,72 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "a32cf2ac_059cf235",
+        "filename": "pjnath/include/pjnath/stun_session.h",
+        "patchSetId": 1
+      },
+      "lineNbr": 418,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:58:10Z",
+      "side": 1,
+      "message": "[info] Line 418: New fields are added to the public pj_stun_tx_data struct, and `retry_request` takes a const request, so it cannot update per-request state. The contract that the callback must propagate `auth_retry` is easy to get wrong. Consider documenting that the callback runs with the session lock held and that the request is destroyed afterwards.",
+      "revId": "d4715504c07e5a321b229184c938f71c7a68b4f3",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "0a2e37f3_1fbf78ff",
+        "filename": "pjnath/src/pjnath/stun_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1038,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:58:10Z",
+      "side": 1,
+      "message": "[warning] Line 1038: tsx_add() now runs before the send. On send failure, pj_stun_msg_destroy_tdata() is called. Verify it removes the tdata from the pending list, otherwise a dangling entry is left. Also check that nothing after the send touches tdata, since a send callback may now cancel it.",
+      "revId": "d4715504c07e5a321b229184c938f71c7a68b4f3",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "4110161e_e6b18f5f",
+        "filename": "pjnath/src/pjnath/stun_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1197,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:58:10Z",
+      "side": 1,
+      "message": "[error] Line 1197: Use-after-free: pj_stun_msg_destroy_tdata() unlinks the tdata and releases its pool, but the loop then reads `tdata-\u003enext` from the freed object. Save `next` before destroying, e.g. `pj_stun_tx_data *next \u003d tdata-\u003enext; ... tdata \u003d next;`. Also confirm destroy_tdata stops the client tsx, so no timeout or response callback fires for the cancelled request.",
+      "revId": "d4715504c07e5a321b229184c938f71c7a68b4f3",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "78ce0bd7_51537742",
+        "filename": "pjnath/src/pjnath/turn_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1030,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:58:10Z",
+      "side": 1,
+      "message": "[warning] Line 1030: The retry path passes options\u003d0 and relies on each perm\u0027s existing `renew` flag. A retry with a changed batch could skip peers whose `perm-\u003ebatch_id` already matches the new batch_id; please confirm this cannot drop peers that still need to be sent. Also, no tests were added for the nonce-mismatch rebatch, reset cancellation, or IF_MISSING skip paths.",
+      "revId": "d4715504c07e5a321b229184c938f71c7a68b4f3",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
