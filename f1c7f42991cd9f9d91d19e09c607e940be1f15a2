@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "e8545e50_c5b2d23d",
+        "filename": "pjnath/src/pjnath/turn_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 898,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:49:12Z",
+      "side": 1,
+      "message": "[warning] Line 898: 🟡 This reserves four authentication attribute slots, but the packet-size calculation above uses `tdata-\u003eauth_info` lengths, which are zero until a challenge supplies the realm and nonce. A first authentication challenge to CreatePermission retries the same peer list with USERNAME/REALM/NONCE/MESSAGE-INTEGRITY; a large batch can therefore exceed `PJ_STUN_MAX_PKT_LEN` on retry and fail. Reserve the future authentication bytes as well when credentials are configured.",
+      "revId": "f1c7f42991cd9f9d91d19e09c607e940be1f15a2",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
