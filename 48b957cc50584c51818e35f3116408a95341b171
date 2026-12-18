@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "9698d07d_ae851cf4",
+        "filename": "pjnath/src/pjnath/turn_session.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 957,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:43:51Z",
+      "side": 1,
+      "message": "[warning] Line 957: 🟡 If a large input spans batches and its remaining addresses only repeat peers already added in this call, the loop skips them but still sends this empty CreatePermission request. TURN requires at least one XOR-PEER-ADDRESS, so the server rejects the extra request even though set_perm already returned success. Destroy/skip the request when no peer attributes were added.",
+      "revId": "48b957cc50584c51818e35f3116408a95341b171",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
