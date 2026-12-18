@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "da20f331_144cd833",
+        "filename": "pjnath/src/pjnath/stun_sock.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2479,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:55:53Z",
+      "side": 1,
+      "message": "[error] Line 2479: 🔴 During `pj_activesock_close()`, `pj_ioqueue_unregister()` drains completed-write callbacks with their positive `written` value before it reports still-pending writes as `-PJ_ECANCELLED`. Forwarding every callback here therefore lets a successful completion enter ICE `on_data_sent()` while `update_comp_cnt()` is still destroying components; it can call `check_pending_send()` and dispatch queued traffic against a component/socket that is being removed. Defer all application completions while component removal is in progress until the component list is consistent, then replay each original status (or otherwise prevent queue advancement during teardown).",
+      "revId": "888246d899d87241f0660f056a8b57083114dc6f",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
