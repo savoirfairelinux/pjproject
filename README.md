@@ -55,7 +55,9 @@ candidates, as required by RFC 6544 section 8. In UDP-only sessions,
 aggressive nomination can select different
 pairs if a preferred nomination arrives after the other peer has finished.
 TCP peer sends through the STUN socket API take the payload **without**
-an RFC 4571 prefix; the socket adds and removes framing. The `icedemo`
+an RFC 4571 prefix; the socket adds and removes framing. Before the
+answer arrives, source checking accepts data on the exact TCP stream
+that received the peer's authenticated nomination. The `icedemo`
 sample accepts `--ice-tcp --regular`; `--turn-tcp` alone still requests
 a UDP relay over a TCP connection to TURN.
 

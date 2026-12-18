@@ -571,6 +571,7 @@ int ice_tcp_restart_test(void)
     cfg.stun.loop_addr = PJ_TRUE;
     cfg.stun.conn_type = PJ_STUN_TP_TCP;
     cfg.opt.aggressive = PJ_FALSE;
+    cfg.opt.check_src_addr = PJ_TRUE;
     cfg.opt.trickle = PJ_ICE_SESS_TRICKLE_FULL;
     cfg.opt.nominated_check_delay = 0;
     if (pj_sockaddr_init(pj_AF_INET(), &cfg.stun.cfg.bound_addr, &loop, 0)) {
@@ -608,6 +609,37 @@ int ice_tcp_restart_test(void)
         }
         for (i=0; i<2; ++i) {
             struct ice_ept *other = &ep[1-i];
+
+            if (!round && i == 1) {
+                unsigned j;
+                pj_status_t status;
+
+                /* The controlling peer can send on its nominated TCP
+                 * stream before the other peer receives the answer. */
+                for (j=0; j<150 && ep[0].result.nego_status == PJ_EPENDING;
+                     ++j)
+                {
+                    poll_events(&app.stun_cfg, 20, PJ_FALSE);
+                }
+                if (ep[0].result.nego_status != PJ_SUCCESS) {
+                    rc = -24; goto done;
+                }
+                status = pj_ice_strans_sendto2(ep[0].ice, 1, "early", 5,
+                                   &remote[1].addr,
+                                   pj_sockaddr_get_len(&remote[1].addr));
+                if (status != PJ_SUCCESS && status != PJ_EPENDING) {
+                    rc = -25; goto done;
+                }
+                if (status == PJ_EPENDING)
+                    ++pending[0];
+                for (j=0; j<50 && !ep[1].result.rx_cnt[1]; ++j)
+                    poll_events(&app.stun_cfg, 20, PJ_FALSE);
+                if (ep[1].result.rx_cnt[1] != 1) {
+                    rc = -26; goto done;
+                }
+                ep[1].result.rx_cnt[1] = 0;
+            }
+
             /* End gathering explicitly on the first call. On restart,
              * trickle the only candidate after starting with an empty list.
              */
