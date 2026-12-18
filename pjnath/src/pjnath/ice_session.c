@@ -4808,7 +4808,28 @@ pj_status_t ice_sess_rx_pkt(pj_ice_sess *ice, unsigned comp_id,
             pj_bool_t check_addr = PJ_TRUE;
             pj_sockaddr *raddr = &comp->rcand_check_addr;
 
-            if (!pj_sockaddr_has_addr(raddr)) {
+            /* A peer can send data after nominating its TCP stream,
+             * before we have the answer and can replay its STUN checks.
+             */
+            if (input && input->id && !ice->is_complete &&
+                ice->role == PJ_ICE_SESS_ROLE_CONTROLLED)
+            {
+                const pj_ice_rx_check *c;
+                for (c = ice->early_check.next; c != &ice->early_check;
+                     c = c->next)
+                {
+                    if (c->use_candidate && c->comp_id == comp_id &&
+                        c->transport_id == transport_id &&
+                        c->tcp_id == input->id &&
+                        pj_sockaddr_cmp(src_addr, &c->src_addr) == 0)
+                    {
+                        check_addr = PJ_FALSE;
+                        break;
+                    }
+                }
+            }
+
+            if (check_addr && !pj_sockaddr_has_addr(raddr)) {
                 for (i = 0; i < ice->rcand_cnt; ++i) {
                     /* Make sure that the source address is part of the remote
                      * candidate and it is a valid (already checked). 
