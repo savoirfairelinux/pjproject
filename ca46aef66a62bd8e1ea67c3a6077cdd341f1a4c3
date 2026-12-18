@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "b222a087_5f6c920e",
+        "filename": "pjmedia/src/pjmedia/transport_ice.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 2038,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:54:10Z",
+      "side": 1,
+      "message": "[error] Line 2038: 🔴 When a remote TCP offer includes a DTLS fingerprint and the local default candidate is UDP, this leaves `required` as UDP because the setup-based direction selection is skipped for DTLS. The function then copies the remote TCP profile into the local SDP while retaining the UDP candidate address/port. Select an available TCP candidate independently of DTLS\u0027s `a\u003dsetup` role, or reject the TCP offer if none is available.",
+      "revId": "ca46aef66a62bd8e1ea67c3a6077cdd341f1a4c3",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "69da9cc0_6041e583",
+        "filename": "pjmedia/src/pjmedia/transport_srtp_dtls.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 1732,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:54:10Z",
+      "side": 1,
+      "message": "[error] Line 1732: 🔴 A TCP ICE default is later overwritten on the DTLS offerer path: `dtls_encode_sdp()` assigns `ID_TP_DTLS_SRTP` (`UDP/TLS/RTP/SAVP`) at line 1832, so the resulting offer advertises UDP DTLS despite the TCP default emitted by ICE. Preserve the TCP transport when generating the DTLS profile, and ensure the TCP DTLS profile is recognized by the SDP parser.",
+      "revId": "ca46aef66a62bd8e1ea67c3a6077cdd341f1a4c3",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
