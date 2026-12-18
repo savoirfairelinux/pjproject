@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "3318ba14_9e255c83",
+        "filename": "pjsip/src/pjsua-lib/pjsua_call.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 6075,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T17:19:12Z",
+      "side": 1,
+      "message": "[warning] Line 6075: 🟡 The completed SDP body can fit `PJSIP_MAX_PKT_LEN` while the SIP request headers make the serialized INFO exceed the same fixed transmit buffer. That failure is returned by `pjsua_call_send_request()` as `PJSIP_EMSGTOOLONG`, but this branch sends it to `on_return` with the retry state still RUNNING, so this generation polls and fails indefinitely. Treat the oversized-message status as `capacity_error` here while leaving unrelated send failures on the transient retry path.",
+      "revId": "ef69cb735115252ce01d25b0139feb30433589d8",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
