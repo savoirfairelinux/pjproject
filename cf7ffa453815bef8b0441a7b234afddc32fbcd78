@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "3fcccbe6_f3a71799",
+        "filename": "pjnath/src/pjnath-test/ice_test.c",
+        "patchSetId": 1
+      },
+      "lineNbr": 3852,
+      "author": {
+        "id": 1196
+      },
+      "writtenOn": "2026-12-18T16:33:40Z",
+      "side": 1,
+      "message": "[warning] Line 3852: 🟡 The timing assertion (best[1] \u003e 20*best[0]+1000 us) is timing-based and can flake on loaded CI. It does catch the O(n^2) regression it targets, but consider a larger floor or only logging the times under --ci-mode. The correctness checks on the retained pairs are deterministic and are the valuable part.",
+      "revId": "cf7ffa453815bef8b0441a7b234afddc32fbcd78",
+      "serverId": "1e26b4c1-6b8c-47ff-9df7-501b633d3b5a"
+    }
+  ]
+}
